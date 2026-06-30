@@ -61,6 +61,8 @@ A snip is captured one of four ways; the result always lands in the **editor tab
    and stitches tiles cropped to the scroller's on-screen rect into one tall image. Capped by
    `MAX_DIM` (16384) **and** `MAX_AREA` (memory budget); stays under `captureVisibleTab`'s rate
    limit (`CAPTURE_GAP_MS`); stops if scrolling stalls and trims the blank tail; restores scroll.
+   `position:fixed`/`sticky` bars (headers/footers/CTAs) are tagged (`pageMarkFixed`) and shown
+   on the **first tile only** (`pageSetFixedHidden`), so they don't repeat down every cut.
 4. **Desktop** ("outside the browser") — captured **in the editor tab**, not the worker,
    because `getUserMedia` needs a DOM. `chrome.desktopCapture.chooseDesktopMedia(["screen",
    "window"])` → `getUserMedia` desktop stream → grab one video frame to a canvas.

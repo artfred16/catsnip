@@ -176,9 +176,63 @@ function pagePrep() {
   s.textContent = "::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}html{scroll-behavior:auto!important}";
   (document.head || document.documentElement).appendChild(s);
 }
+// Hide elements that are *genuinely* pinned to the viewport (sticky headers, footers, cookie/CTA
+// bars) so they don't repeat in every stitched tile. Run fresh AT EACH tile (not just scroll 0)
+// because many sites only make the header fixed once you scroll (a JS-toggled class). The top tile
+// is skipped, so each bar still appears once.
+//
+// Detection is two-stage to avoid false positives: (1) candidates whose computed position is
+// fixed/sticky and that are on screen — descending OPEN shadow roots, since custom-element headers
+// and consent banners (OneTrust/Cookiebot, chat widgets) live there and getElementsByTagName can't
+// see them; (2) a tiny probe scroll — a truly viewport-pinned bar's top doesn't move, whereas a
+// "position:fixed" element trapped in a transformed/filtered ancestor (which actually scrolls) or a
+// not-yet-stuck sticky element does move, so we leave those alone (they're real content).
+function pageHideFixedNow() {
+  const vh = window.innerHeight, vw = window.innerWidth;
+  // Re-assert on already-tagged bars, in case the site re-showed them since the last tile.
+  const tagged = document.querySelectorAll("[data-snip-fixed]");
+  for (let i = 0; i < tagged.length; i++) tagged[i].style.setProperty("visibility", "hidden", "important");
+
+  const cand = [];
+  const visit = (root) => {
+    const list = root.querySelectorAll("*");
+    for (let i = 0; i < list.length; i++) {
+      const el = list[i];
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.hasAttribute("data-snip-fixed")) continue;
+      const p = getComputedStyle(el).position;
+      if (p !== "fixed" && p !== "sticky") continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) continue;                   // not visible
+      if (r.height >= vh * 0.85 && r.width >= vw * 0.85) continue; // full-screen shell/scroller — leave it
+      if (r.bottom <= 0 || r.top >= vh) continue;                  // not currently on screen
+      cand.push({ el, top0: r.top });
+    }
+  };
+  if (document.body) visit(document.body);
+  if (!cand.length) return;
+
+  const sc = document.querySelector('[data-snip-scroller="1"]');
+  const winY0 = window.scrollY, scY0 = sc ? sc.scrollTop : 0, D = 12;
+  if (sc) sc.scrollTop = scY0 + D; else window.scrollTo(0, winY0 + D);
+  for (let i = 0; i < cand.length; i++) {
+    if (Math.abs(cand[i].el.getBoundingClientRect().top - cand[i].top0) <= 1) {  // didn't move → pinned
+      cand[i].el.setAttribute("data-snip-fixed", "");
+      cand[i].el.style.setProperty("visibility", "hidden", "important");
+    }
+  }
+  if (sc) sc.scrollTop = scY0; else window.scrollTo(0, winY0);   // restore the tile's scroll
+}
 function pageRestore(scrollY, winY) {
   const s = document.getElementById("__snip_prep");
   if (s) s.remove();
+  const unhide = (root) => {
+    const fx = root.querySelectorAll("[data-snip-fixed]");
+    for (let i = 0; i < fx.length; i++) { fx[i].style.removeProperty("visibility"); fx[i].removeAttribute("data-snip-fixed"); }
+    const all = root.querySelectorAll("*");
+    for (let i = 0; i < all.length; i++) if (all[i].shadowRoot) unhide(all[i].shadowRoot);
+  };
+  unhide(document);                                              // walk shadow roots too, or they stay hidden forever
   const el = document.querySelector('[data-snip-scroller="1"]');
   if (el) { el.scrollTop = scrollY; el.removeAttribute("data-snip-scroller"); window.scrollTo(0, winY); }
   else window.scrollTo(0, scrollY);
@@ -220,6 +274,10 @@ async function captureFullPage(tab) {
       prevAy = ay;
       if (!first) await sleep(CAPTURE_GAP_MS); else first = false;
       await sleep(SETTLE_MS);
+      // On every tile after the top one, hide whatever is pinned to the viewport *now* (catches
+      // headers that only become fixed once scrolled). The top tile keeps them, so each shows once.
+      // Run after the settle (so the site's own scroll handler has applied), just before capture.
+      if (ay > 0) { await exec(pageHideFixedNow); await sleep(80); }
       const bmp = await bitmapFromDataUrl(await captureVisibleRetry(tab.windowId));
       const sliceDev = Math.max(1, Math.round(Math.min(m.vh, fullH - ay) * dpr));
       const dy = Math.round(ay * dpr);
