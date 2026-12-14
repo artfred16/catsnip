@@ -38,7 +38,7 @@ CAPTURE
 • Screen or window — capture any display or app window, even with the browser minimized
 
 EDIT
-• Arrows, rectangles, ellipses, pen, highlighter, text, and blur / redact
+• Arrows, rectangles, ellipses, pen, highlighter, text, numbered step markers, and blur / redact
 • Select, move, resize, restyle, and delete any markup — undo/redo everything
 • Type text directly on the image; double-click to edit it in place
 • Crop to exactly what you want

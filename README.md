@@ -18,7 +18,8 @@ device.
   - **Screen or window** — any display or app window via the OS picker — *outside the
     browser*.
 - **Annotate** — arrow, rectangle, ellipse, freehand pen, highlighter, text, and
-  **blur / redact**. Pick a color and size; **undo/redo** everything.
+  **blur / redact**, plus **numbered step markers** (1, 2, 3… — click to drop, they renumber
+  themselves when you delete one). Pick a color and size; **undo/redo** everything.
 - **Editable elements** — with the **Select** tool, click any annotation to **move** it, drag
   its **handles to resize**, change its color/size, or **Delete** to remove it. Drawn shapes are
   auto-selected so you can adjust them right away.
@@ -108,7 +109,8 @@ Common tasks — each is also a Claude Code skill under `.claude/skills/`:
 | Task | Command | Output |
 | --- | --- | --- |
 | Package the Web Store zip | `./build.sh` | `dist/snip-v<version>.zip` |
-| Regenerate the icon (dependency-free) | `python3 icons/gen_icons.py` | `icons/icon*.png` |
+| Run the unit tests (no deps) | `node --test` | pass/fail |
+| Regenerate the icon from `icons/icon.svg` | LogoLoom kit, or `./icons/render-icons.sh` | `icons/icon*.png` |
 | Vendor the OCR engine (one-time) | `./fetch-ocr.sh` | `lib/tesseract/*` |
 
 To cut a release: bump `version` in `manifest.json`, write release notes under

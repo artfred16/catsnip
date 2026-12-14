@@ -14,15 +14,21 @@
   window.__SNIP_OVERLAY_ACTIVE = true;
 
   const image = window.__SNIP_IMAGE || "";
+  // Drop the global as soon as we've read it: it's a multi-MB data URL that would otherwise stay
+  // alive in this tab's isolated world for as long as the page is open (one per snip).
+  window.__SNIP_IMAGE = null;
   const dpr = window.devicePixelRatio || 1;
   const root = document.createElement("div");
   root.className = "snip-ov-root";
+  root.tabIndex = -1;           // focusable, so Esc reaches us even if an iframe/input had focus
   root.innerHTML =
-    `<img class="snip-ov-frozen" src="${image}" alt="">` +
+    `<img class="snip-ov-frozen" alt="">` +
     `<div class="snip-ov-dim"></div>` +
     `<div class="snip-ov-sel" hidden><div class="snip-ov-size"></div></div>` +
     `<div class="snip-ov-hint">Drag to snip a region · <b>Esc</b> to cancel</div>`;
+  root.querySelector(".snip-ov-frozen").src = image;   // set as a property, never spliced into HTML
   document.documentElement.appendChild(root);
+  root.focus({ preventScroll: true });
 
   const dim = root.querySelector(".snip-ov-dim");
   const sel = root.querySelector(".snip-ov-sel");
@@ -30,8 +36,16 @@
 
   let startX = 0, startY = 0, dragging = false;
 
+  // The worker keeps the clean shot in memory; ping it so an idle-timeout restart can't drop it
+  // while the user is still deciding what to select.
+  const ping = () => { try { chrome.runtime.sendMessage({ type: "snip-overlay-ping" }).catch(() => {}); } catch {} };
+  const keepAlive = setInterval(ping, 20000);
+
   function teardown() {
+    clearInterval(keepAlive);
     window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("mousemove", onMove, true);
+    window.removeEventListener("mouseup", onUp, true);
     root.remove();
     window.__SNIP_OVERLAY_ACTIVE = false;
   }
@@ -71,7 +85,8 @@
     if (r.w < 5 || r.h < 5) {   // treat a tiny drag/click as "start over"
       sel.hidden = true; dim.hidden = false; return;
     }
-    chrome.runtime.sendMessage({ type: "snip-overlay-selected", rect: r, dpr });
+    // Report the viewport size too, so the worker scales by the captured image's real px ratio.
+    chrome.runtime.sendMessage({ type: "snip-overlay-selected", rect: r, dpr, view: { w: window.innerWidth, h: window.innerHeight } });
     teardown();
   }
   function onKey(e) {

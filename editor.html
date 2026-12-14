@@ -52,6 +52,7 @@
         <button class="tool" data-tool="highlight" title="Highlighter (H)"><svg viewBox="0 0 24 24"><path d="M4 20h16M5 16l3 3 9-9-3-3-9 9z"/></svg></button>
         <button class="tool" data-tool="text" title="Text (T)"><svg viewBox="0 0 24 24"><path d="M5 6h14M12 6v13M9 19h6"/></svg></button>
         <button class="tool" data-tool="blur" title="Blur / redact (B)"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 8h.01M12 8h.01M16 8h.01M8 12h.01M12 12h.01M16 12h.01M8 16h.01M12 16h.01M16 16h.01"/></svg></button>
+        <button class="tool" data-tool="step" title="Numbered step (N)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M10.5 9.5L12.5 8v8"/></svg></button>
       </div>
 
       <div class="tool-group">
@@ -136,7 +137,7 @@
       </aside>
     </div>
 
-    <p id="toast" class="toast" hidden></p>
+    <p id="toast" class="toast" role="status" aria-live="polite" hidden></p>
   </section>
 
   <script src="lib/jszip.min.js"></script>

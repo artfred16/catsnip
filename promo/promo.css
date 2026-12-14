@@ -1,8 +1,9 @@
 /* Catsnip — Chrome Web Store promo tiles (rendered to 1280×800 via headless Chrome). */
 * { margin: 0; padding: 0; box-sizing: border-box; }
 :root {
-  --indigo: #4f46e5;
-  --indigo-dark: #3730a3;
+  --brand: #2563eb;        /* matches the icon tile gradient (icons/icon.svg) */
+  --brand-dark: #1e40af;
+  --accent: #ffcf3f;       /* the icon's yellow scissors */
   --ink: #1f2430;
   --muted: #6b7280;
   --line: #e8eaf1;
@@ -15,7 +16,7 @@ body {
 }
 .tile {
   width: 1280px; height: 800px; overflow: hidden;
-  background: linear-gradient(135deg, #4f46e5 0%, #3730a3 100%);
+  background: linear-gradient(135deg, #3b82f6 0%, #1e40af 100%);
   display: flex; flex-direction: column; align-items: center;
   padding: 54px 64px 0; position: relative;
 }
@@ -23,12 +24,12 @@ body {
 .tile::before, .tile::after {
   content: ""; position: absolute; border-radius: 50%; filter: blur(2px); opacity: .18;
 }
-.tile::before { width: 420px; height: 420px; background: #a5b4fc; top: -140px; right: -120px; }
-.tile::after { width: 360px; height: 360px; background: #312e81; bottom: -160px; left: -120px; opacity: .35; }
+.tile::before { width: 420px; height: 420px; background: #93c5fd; top: -140px; right: -120px; }
+.tile::after { width: 360px; height: 360px; background: #1e3a8a; bottom: -160px; left: -120px; opacity: .35; }
 
 .head { text-align: center; z-index: 2; }
 .brandrow { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 16px; }
-.brandrow img { width: 40px; height: 40px; border-radius: 9px; }
+.brandrow img { width: 56px; height: 56px; margin: -4px; filter: drop-shadow(0 3px 8px rgba(15,23,42,.45)); }   /* the icon carries its own rounded tile + margin; shadow lifts it off the blue */
 .brandrow b { font-size: 22px; font-weight: 700; letter-spacing: .3px; opacity: .95; }
 .headline { font-size: 46px; font-weight: 750; letter-spacing: -.5px; line-height: 1.05; }
 .sub { font-size: 21px; font-weight: 500; opacity: .9; margin-top: 12px; }
@@ -70,27 +71,30 @@ body {
 
 /* ---- scene: region overlay ---- */
 .ov-dim { position: absolute; inset: 0; background: rgba(17,24,39,.5); }
-.ov-sel { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 2px var(--indigo), 0 0 0 2000px rgba(17,24,39,.5); }
+.ov-sel { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 2px var(--brand), 0 0 0 2000px rgba(17,24,39,.5); }
 .ov-sel .ov-shot { position: absolute; inset: 0; overflow: hidden; }
-.ov-size { position: absolute; top: -30px; left: 0; background: var(--indigo); color: #fff; font-size: 13px; font-weight: 700; padding: 3px 9px; border-radius: 6px; }
+.ov-size { position: absolute; top: -30px; left: 0; background: var(--brand); color: #fff; font-size: 13px; font-weight: 700; padding: 3px 9px; border-radius: 6px; }
 .ov-hint { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); background: rgba(17,24,39,.88); color: #fff; font-size: 13px; font-weight: 600; padding: 8px 16px; border-radius: 999px; }
 .crosshair { position: absolute; inset: 0; cursor: crosshair; }
 
 /* ---- scene: editor ---- */
 .etool { height: 50px; background: #f6f7fb; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 6px; padding: 0 12px; flex: none; }
 .ebtn { width: 32px; height: 32px; border: 1px solid var(--line); background: #fff; border-radius: 7px; display: flex; align-items: center; justify-content: center; color: var(--ink); }
-.ebtn.on { background: var(--indigo); border-color: var(--indigo); color: #fff; }
+.ebtn.on { background: var(--brand); border-color: var(--brand); color: #fff; }
 .ebtn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .esep { width: 1px; height: 22px; background: var(--line); margin: 0 3px; }
 .espacer { flex: 1; }
 .epill { height: 30px; border-radius: 8px; padding: 0 14px; display: flex; align-items: center; font-size: 13px; font-weight: 650; }
-.epill.primary { background: var(--indigo); color: #fff; }
-.epill.ghost { background: #fff; color: var(--indigo); border: 1px solid var(--line); }
+.epill.primary { background: var(--brand); color: #fff; }
+.epill.ghost { background: #fff; color: var(--brand); border: 1px solid var(--line); }
 .estage { flex: 1; background: #eef0f6; display: flex; align-items: center; justify-content: center; padding: 26px; position: relative; }
 .canvaswrap { position: relative; border-radius: 8px; overflow: hidden; box-shadow: 0 8px 24px rgba(16,24,40,.16); }
 
 /* annotations overlaid on a shot */
-.a-arrow, .a-rect, .a-text, .a-blur, .a-hi { position: absolute; }
+.a-arrow, .a-rect, .a-text, .a-blur, .a-hi, .a-step { position: absolute; }
+/* numbered step marker — mirrors drawStep() in editor.js: filled circle, white ring, bold digit */
+.a-step { width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%; background: #ef4444; border: 3px solid #fff;
+  color: #fff; font-weight: 800; font-size: 20px; display: flex; align-items: center; justify-content: center; box-shadow: 0 3px 8px rgba(15,23,42,.35); }
 .a-rect { border: 4px solid #ef4444; border-radius: 4px; }
 .a-text { color: #ef4444; font-weight: 800; font-size: 22px; text-shadow: 0 1px 2px rgba(255,255,255,.6); }
 .a-blur { background: rgba(120,120,130,.55); backdrop-filter: blur(7px); border-radius: 3px; }
@@ -111,8 +115,8 @@ body {
 .appwin .tb { height: 36px; background: #20232b; display: flex; align-items: center; gap: 7px; padding: 0 12px; }
 .appwin .tb .dot { width: 11px; height: 11px; }
 .appwin .body { background: #11141a; color: #cbd5e1; }
-.capframe { position: absolute; inset: 0; border: 3px solid #fff; box-shadow: 0 0 0 3px var(--indigo), 0 0 0 9999px rgba(17,24,39,.45); border-radius: 8px; }
-.caphandle { position: absolute; width: 12px; height: 12px; background: #fff; border: 2px solid var(--indigo); border-radius: 2px; }
+.capframe { position: absolute; inset: 0; border: 3px solid #fff; box-shadow: 0 0 0 3px var(--brand), 0 0 0 9999px rgba(17,24,39,.45); border-radius: 8px; }
+.caphandle { position: absolute; width: 12px; height: 12px; background: #fff; border: 2px solid var(--brand); border-radius: 2px; }
 
 /* compact "captured screenshot" mock used inside the editor/frame scenes */
 .shot { width: 100%; height: 100%; background: #fff; position: relative; overflow: hidden; }

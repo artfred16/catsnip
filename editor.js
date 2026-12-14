@@ -227,7 +227,45 @@ function drawText(ctx, o) {
   String(o.text).split("\n").forEach((ln, i) => ctx.fillText(ln, o.x, o.y + i * o.size * 1.25));
   ctx.restore();
 }
-function drawOp(ctx, base, o) {
+/* ---------- numbered step markers ----------
+ * A "step" op is a filled, numbered circle {x, y (center), r, color}. Its number is NOT stored:
+ * it is the op's 1-based position among the snip's step ops, so deleting step 2 renumbers 3→2
+ * and undo/redo/reorder can never leave duplicates or gaps. */
+function stepNumbers(ops) {
+  const m = new Map();
+  let n = 0;
+  for (const o of ops) if (o.type === "step") m.set(o.id, ++n);
+  return m;
+}
+function stepRadius(width) { return 8 + width * 3; }       // the Size slider (1–28) → radius px
+// Dark or white digits, whichever reads better on the marker's fill (WCAG relative luminance).
+function contrastText(hex) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || "");
+  if (!m) return "#ffffff";
+  const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  const L = 0.2126 * lin(parseInt(m[1], 16)) + 0.7152 * lin(parseInt(m[2], 16)) + 0.0722 * lin(parseInt(m[3], 16));
+  return L > 0.4 ? "#111827" : "#ffffff";
+}
+function drawStep(ctx, o, n) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
+  ctx.fillStyle = o.color;
+  ctx.shadowColor = "rgba(15,23,42,0.35)"; ctx.shadowBlur = o.r * 0.35; ctx.shadowOffsetY = o.r * 0.08;
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = Math.max(2, o.r * 0.14);
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  const label = String(n || "?");
+  ctx.fillStyle = contrastText(o.color);
+  ctx.font = `bold ${Math.round(o.r * (label.length > 1 ? 0.95 : 1.15))}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(label, o.x, o.y + o.r * 0.05);
+  ctx.restore();
+}
+
+function drawOp(ctx, base, o, n) {
   switch (o.type) {
     case "arrow": return drawArrow(ctx, o);
     case "rect": ctx.save(); ctx.strokeStyle = o.color; ctx.lineWidth = o.width; ctx.strokeRect(o.x, o.y, o.w, o.h); ctx.restore(); return;
@@ -236,6 +274,7 @@ function drawOp(ctx, base, o) {
     case "highlight": return drawStrokePath(ctx, o, 0.35);
     case "blur": return drawBlur(ctx, base, o);
     case "text": return drawText(ctx, o);
+    case "step": return drawStep(ctx, o, n);
   }
 }
 
@@ -256,7 +295,8 @@ function drawCropPreview(ctx, snip, d) {
 // The element under live text editing is skipped — the inline textarea stands in for it.
 function drawContent(ctx, snip, withDraft) {
   ctx.drawImage(snip.base, 0, 0);
-  for (const o of snip.annotations) { if (o.id === state.editingId) continue; drawOp(ctx, snip.base, o); }
+  const nums = stepNumbers(snip.annotations);
+  for (const o of snip.annotations) { if (o.id === state.editingId) continue; drawOp(ctx, snip.base, o, nums.get(o.id)); }
   if (withDraft && draft) {
     if (draft.type === "crop") drawCropPreview(ctx, snip, draft);
     else drawOp(ctx, snip.base, normalizeDraft(draft));
@@ -383,8 +423,18 @@ function renderGallery() {
     const del = document.createElement("button");
     del.className = "gi-del"; del.type = "button"; del.title = "Remove"; del.textContent = "×";
     del.addEventListener("click", (e) => { e.stopPropagation(); removeSnip(s.id); });
+    del.setAttribute("aria-label", `Remove ${s.name}`);
     li.append(img, name, del);
+    // Keyboard reachable: a focusable "button" that Enter/Space activates.
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
+    li.setAttribute("aria-label", `Open ${s.name}`);
+    if (s.id === state.activeId) li.setAttribute("aria-current", "true");
     li.addEventListener("click", () => setActive(s.id));
+    li.addEventListener("keydown", (e) => {
+      if (e.target !== li) return;
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(s.id); }
+    });
     list.appendChild(li);
   }
 }
@@ -409,6 +459,7 @@ function getBBox(o) {
     case "rect": case "ellipse": case "blur": return { x: o.x, y: o.y, w: o.w, h: o.h };
     case "arrow": return { x: Math.min(o.x1, o.x2), y: Math.min(o.y1, o.y2), w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
     case "text": { const m = measureText(o); return { x: o.x, y: o.y, w: m.w, h: m.h }; }
+    case "step": return { x: o.x - o.r, y: o.y - o.r, w: o.r * 2, h: o.r * 2 };
     case "pen": case "highlight": {
       let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
       for (const p of o.points) { a = Math.min(a, p.x); b = Math.min(b, p.y); c = Math.max(c, p.x); d = Math.max(d, p.y); }
@@ -449,6 +500,7 @@ function handlePoints(o) {
   ];
   // Text width is font-driven (not handle-driven), so only height-changing handles make sense.
   if (o.type === "text") return all.filter((h) => h.name !== "e" && h.name !== "w");
+  if (o.type === "step") return all.filter((h) => h.name.length === 2);   // corners only: it stays a circle
   return all;
 }
 function handleAt(o, p) {
@@ -485,6 +537,7 @@ function applyResize(o, inter, p) {
   if (n.includes("s")) bottom = p.y;
   const nb = { x: Math.min(left, right), y: Math.min(top, bottom), w: Math.max(min, Math.abs(right - left)), h: Math.max(min, Math.abs(bottom - top)) };
   if (o.type === "rect" || o.type === "ellipse" || o.type === "blur") { o.x = nb.x; o.y = nb.y; o.w = nb.w; o.h = nb.h; }
+  else if (o.type === "step") { o.r = Math.max(8, (nb.w + nb.h) / 4); o.x = nb.x + nb.w / 2; o.y = nb.y + nb.h / 2; }
   else if (o.type === "text") {
     // Width is font/content-driven: only scale the font from the height change; keep x anchored,
     // and anchor the bottom edge when dragging a north handle so the text doesn't jump.
@@ -569,6 +622,14 @@ function onPointerDown(e) {
   if (state.tool === "text") {
     e.preventDefault();   // don't let the default mousedown move focus off the textarea we're opening
     beginTextEdit({ x: p.x, y: p.y }, true);   // inline editable box on the canvas
+    return;
+  }
+  if (state.tool === "step") {
+    // One click = one marker; the tool stays active so 1, 2, 3… can be dropped in a row.
+    snip.annotations.push({ id: uid(), type: "step", color: state.color, r: stepRadius(state.width), x: p.x, y: p.y });
+    pushHistory(snip);
+    render();
+    renderGallery();
     return;
   }
   view.setPointerCapture(e.pointerId);
@@ -749,9 +810,16 @@ function cancelTextEditor() {
   render();
 }
 
+// Intersect a content-space rect with the image bounds. Both edges are clamped (not just the
+// origin), so a crop dragged past the top/left edge keeps its far edge instead of sliding the
+// whole selection over by the overshoot. Pure — unit-tested.
+function clampRect(r, W, H) {
+  const x0 = Math.max(0, Math.min(W, Math.round(r.x))), y0 = Math.max(0, Math.min(H, Math.round(r.y)));
+  const x1 = Math.max(0, Math.min(W, Math.round(r.x + r.w))), y1 = Math.max(0, Math.min(H, Math.round(r.y + r.h)));
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
 function applyCrop(snip, r) {
-  const x = Math.max(0, Math.round(r.x)), y = Math.max(0, Math.round(r.y));
-  const w = Math.min(snip.base.width - x, Math.round(r.w)), h = Math.min(snip.base.height - y, Math.round(r.h));
+  const { x, y, w, h } = clampRect(r, snip.base.width, snip.base.height);
   if (w < 5 || h < 5) { render(); return; }
   const flat = flatten(snip);
   const nb = document.createElement("canvas"); nb.width = w; nb.height = h;
@@ -768,8 +836,11 @@ function applyCrop(snip, r) {
 
 /* ---------- undo / redo ---------- */
 // The selected id may not survive an undo/redo (the element could vanish/reappear), so clear it.
-function undo() { const s = active(); if (s && s.histIndex > 0) { s.histIndex--; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
-function redo() { const s = active(); if (s && s.histIndex < s.history.length - 1) { s.histIndex++; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
+// Ignored mid-gesture: restoring under a live draft/drag would commit that gesture on top of the
+// restored state on pointer-up and wipe the redo branch.
+function busy() { return !!(draft || interaction); }
+function undo() { const s = active(); if (busy()) return; if (s && s.histIndex > 0) { s.histIndex--; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
+function redo() { const s = active(); if (busy()) return; if (s && s.histIndex < s.history.length - 1) { s.histIndex++; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
 function updateUndoRedo() {
   const s = active();
   $("#undo").disabled = !s || s.histIndex <= 0;
@@ -784,6 +855,7 @@ function syncStyleToSelection() {
   const o = selectedOp();
   if (!o) return;
   if (o.type === "text") $("#width").value = Math.max(1, Math.round((o.size - 10) / 4));
+  else if (o.type === "step") $("#width").value = Math.min(28, Math.max(1, Math.round((o.r - 8) / 3)));
   else if (o.width != null) $("#width").value = o.width;
   if (o.color) {
     $("#color").value = /^#[0-9a-f]{6}$/i.test(o.color) ? o.color : $("#color").value;
@@ -802,12 +874,13 @@ const HINTS = {
   highlight: "Drag to highlight.",
   text: "Click where you want text, then type. Enter confirms · Shift+Enter for a new line · Esc cancels.",
   blur: "Drag over anything you want to blur / redact.",
+  step: "Click to drop numbered markers (1, 2, 3…). Deleting one renumbers the rest.",
 };
 function selectTool(tool) {
   exitTextSelect();           // picking a tool leaves Grab-text mode (and cancels in-flight OCR)
   if (tool !== "select") state.selectedId = null;  // leaving select mode deselects
   state.tool = tool;
-  document.querySelectorAll(".tool[data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === tool));
+  document.querySelectorAll(".tool[data-tool]").forEach((b) => { b.classList.toggle("active", b.dataset.tool === tool); b.setAttribute("aria-pressed", String(b.dataset.tool === tool)); });
   view.style.cursor = tool === "select" ? "default" : (tool === "text" ? "text" : "crosshair");
   $("#hint").textContent = HINTS[tool] || "";
   updateSelectionUI();
@@ -898,11 +971,22 @@ function exportCanvas(snip) {
   ctx.drawImage(c, 0, 0);
   return out;
 }
+// Resolves true once Chrome accepted the download (false if it refused), so callers only claim
+// success when there is one.
 function download(blob, filename) {
   const url = URL.createObjectURL(blob);
-  chrome.downloads.download({ url, filename, saveAs: false, conflictAction: "uniquify" }, (id) => {
-    if (chrome.runtime.lastError || id == null) { URL.revokeObjectURL(url); return; }
-    objectUrls.set(id, url);
+  return new Promise((resolve) => {
+    chrome.downloads.download({ url, filename, saveAs: false, conflictAction: "uniquify" }, (id) => {
+      if (chrome.runtime.lastError || id == null) { URL.revokeObjectURL(url); resolve(false); return; }
+      objectUrls.set(id, url);
+      // A small file can finish before this callback runs, i.e. before onChanged could find the
+      // URL in the map — check once so that blob isn't pinned until the tab closes.
+      chrome.downloads.search({ id }, (items) => {
+        const d = items && items[0];
+        if (d && d.state !== "in_progress" && objectUrls.has(id)) { URL.revokeObjectURL(url); objectUrls.delete(id); }
+      });
+      resolve(true);
+    });
   });
 }
 chrome.downloads.onChanged.addListener((delta) => {
@@ -916,8 +1000,10 @@ chrome.downloads.onChanged.addListener((delta) => {
 async function copyImage() {
   const snip = active(); if (!snip) return;
   try {
-    const blob = await canvasToBlob(compose(snip), "image/png");
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    // Hand the clipboard a *promise* of the PNG: encoding a big full-page snip can outlast the
+    // click's user activation, and awaiting it first makes clipboard.write reject.
+    const png = canvasToBlob(compose(snip), "image/png").then((b) => { if (!b) throw new Error("the image is too large to encode"); return b; });
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
     toast("Copied to clipboard", "ok");
   } catch (e) { toast("Couldn't copy: " + (e.message || e), "err"); }
 }
@@ -926,8 +1012,8 @@ async function saveImage() {
   const { mime, ext } = formatInfo();
   const blob = await canvasToBlob(exportCanvas(snip), mime, mime === "image/jpeg" ? state.jpegQuality : undefined);
   if (!blob) { toast("Couldn't encode the image.", "err"); return; }
-  download(blob, `snip-${cleanName(snip.name)}-${timestamp()}.${ext}`);
-  toast("Saved to Downloads", "ok");
+  if (await download(blob, `snip-${cleanName(snip.name)}-${timestamp()}.${ext}`)) toast("Saved to Downloads", "ok");
+  else toast("Couldn't save — the download was blocked.", "err");
 }
 async function saveAll() {
   if (state.snips.length <= 1) return saveImage();
@@ -936,14 +1022,15 @@ async function saveAll() {
   const seen = {};
   for (const snip of state.snips) {
     const blob = await canvasToBlob(exportCanvas(snip), mime, mime === "image/jpeg" ? state.jpegQuality : undefined);
+    if (!blob) { toast(`Couldn't encode “${snip.name}” — it may be too large.`, "err"); return; }
     let base = cleanName(snip.name);
     seen[base] = (seen[base] || 0) + 1;
     if (seen[base] > 1) base = `${base}-${seen[base]}`;
     zip.file(`${base}.${ext}`, blob);
   }
   const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
-  download(out, `snips-${timestamp()}.zip`);
-  toast(`Saved ${state.snips.length} snips as ZIP`, "ok");
+  if (await download(out, `snips-${timestamp()}.zip`)) toast(`Saved ${state.snips.length} snips as ZIP`, "ok");
+  else toast("Couldn't save — the download was blocked.", "err");
 }
 
 /* ---------- OCR (local Tesseract; vendored, no network) ---------- */
@@ -999,19 +1086,29 @@ function ocrMissingMessage(e) {
     ? "OCR engine isn't installed. Run the fetch-ocr step (see README) so OCR works offline."
     : "OCR failed: " + ((e && e.message) || e);
 }
+// OCR runs for seconds while the user can keep editing. A result only describes the snapshot it
+// was run on: if the snip changed meanwhile (e.g. something was blurred), caching it would bring
+// back redacted text in Grab-text / Copy all. Pure — unit-tested.
+function ocrStillValid(snip, snapAtStart) {
+  return !!snip && snip.history[snip.histIndex] === snapAtStart;
+}
 async function runOCR() {
   const snip = active(); if (!snip) return;
+  const snap = snip.history[snip.histIndex];
   $("#ocr-pane").hidden = false;
   $("#ocr").disabled = true;
   ocrStatus("Recognizing text…");
   try {
-    const data = await ocrRecognize(flatten(snip), (p) => ocrStatus(`Recognizing… ${Math.round(p * 100)}%`));
-    snip.ocrText = (data.text || "").trim();
-    snip.ocrLines = extractLines(data);
-    $("#ocr-text").value = snip.ocrText;
-    ocrStatus(snip.ocrText ? "" : "No text found in this snip.", false);
+    const data = await ocrRecognize(flatten(snip), (p) => { if (active() === snip) ocrStatus(`Recognizing… ${Math.round(p * 100)}%`); });
+    const fresh = ocrStillValid(snip, snap);
+    if (fresh) { snip.ocrText = (data.text || "").trim(); snip.ocrLines = extractLines(data); }
+    // Only touch the panel if it still shows this snip (the user may have switched snips).
+    if (active() === snip) {
+      if (!fresh) ocrStatus("The snip changed while reading it — run Extract text again.", true);
+      else { $("#ocr-text").value = snip.ocrText; ocrStatus(snip.ocrText ? "" : "No text found in this snip.", false); }
+    }
   } catch (e) {
-    ocrStatus(ocrMissingMessage(e), true);
+    if (active() === snip) ocrStatus(ocrMissingMessage(e), true);
   } finally {
     $("#ocr").disabled = false;
   }
@@ -1063,8 +1160,14 @@ async function enterTextSelect() {
   $("#text-select-bar").hidden = false;
   tsMsg("Recognizing text…");
   if (!snip.ocrLines) {
+    const snap = snip.history[snip.histIndex];
     try {
       const data = await ocrRecognize(flatten(snip), (p) => { if (token === ocrRunToken) tsMsg(`Recognizing text… ${Math.round(p * 100)}%`); });
+      if (!ocrStillValid(snip, snap)) {        // edited mid-run: drop the stale (maybe redacted) text
+        $("#grab-text").disabled = false;
+        if (token === ocrRunToken) { exitTextSelect(); toast("The snip changed while reading it — try Grab text again.", "err"); }
+        return;
+      }
       snip.ocrText = (data.text || "").trim();
       snip.ocrLines = extractLines(data);
     } catch (e) {
@@ -1113,16 +1216,22 @@ async function grabDesktopFrame(streamId) {
     audio: false,
     video: { mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: streamId } },
   });
-  const v = document.createElement("video");
-  v.srcObject = stream;
-  await v.play().catch(() => {});
-  if (!v.videoWidth) await new Promise((r) => { v.onloadedmetadata = () => r(); });
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const c = document.createElement("canvas");
-  c.width = v.videoWidth; c.height = v.videoHeight;
-  c.getContext("2d").drawImage(v, 0, 0);
-  stream.getTracks().forEach((t) => t.stop());
-  return c;
+  // Always stop the tracks — on any failure below too — or the OS keeps showing "sharing your
+  // screen" for the life of the tab.
+  try {
+    const v = document.createElement("video");
+    v.srcObject = stream;
+    await v.play().catch(() => {});
+    if (!v.videoWidth) await new Promise((r, j) => { v.onloadedmetadata = () => r(); setTimeout(() => j(new Error("The screen stream never started.")), 5000); });
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    v.srcObject = null;
+    return c;
+  } finally {
+    stream.getTracks().forEach((t) => t.stop());
+  }
 }
 async function captureDesktop() {
   show("capturing");
@@ -1170,7 +1279,7 @@ function wireUp() {
   $("#width").addEventListener("input", (e) => {
     state.width = parseInt(e.target.value, 10) || 4;
     const o = selectedOp();
-    if (o) { if (o.type === "text") o.size = 10 + state.width * 4; else if (o.width != null) o.width = state.width; render(); renderGallery(); }
+    if (o) { if (o.type === "text") o.size = 10 + state.width * 4; else if (o.type === "step") o.r = stepRadius(state.width); else if (o.width != null) o.width = state.width; render(); renderGallery(); }
   });
   $("#width").addEventListener("change", () => { saveSettings(); if (selectedOp()) pushHistory(active()); });
   $("#del-sel").addEventListener("click", deleteSelected);
@@ -1240,7 +1349,7 @@ function onKey(e) {
     if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); saveImage(); return; }
     if (mod) return;                                    // ⌘C / ⌘A stay native (copy/select text)
     if (e.key === "Escape") { exitTextSelect(); return; }
-    const t = { v: "select", c: "crop", a: "arrow", r: "rect", o: "ellipse", p: "pen", h: "highlight", t: "text", b: "blur" }[e.key.toLowerCase()];
+    const t = { v: "select", c: "crop", a: "arrow", r: "rect", o: "ellipse", p: "pen", h: "highlight", t: "text", b: "blur", n: "step" }[e.key.toLowerCase()];
     if (t) selectTool(t);                               // a tool hotkey leaves Grab-text and switches tool
     return;
   }
@@ -1256,7 +1365,7 @@ function onKey(e) {
     return;
   }
   if ((e.key === "Delete" || e.key === "Backspace") && state.selectedId) { e.preventDefault(); deleteSelected(); return; }
-  const map = { v: "select", c: "crop", a: "arrow", r: "rect", o: "ellipse", p: "pen", h: "highlight", t: "text", b: "blur" };
+  const map = { v: "select", c: "crop", a: "arrow", r: "rect", o: "ellipse", p: "pen", h: "highlight", t: "text", b: "blur", n: "step" };
   const tool = map[e.key.toLowerCase()];
   if (tool) selectTool(tool);
 }

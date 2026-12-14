@@ -71,16 +71,29 @@ function dataUrlToBlob(dataUrl) {
 }
 async function bitmapFromDataUrl(dataUrl) { return createImageBitmap(dataUrlToBlob(dataUrl)); }
 
-// Crop the clean screenshot to the user's marquee (rect is CSS px in the page viewport;
-// the screenshot is at devicePixelRatio, so scale by dpr). Returns a PNG Blob + dims.
-async function cropToRegion(dataUrl, rect, dpr) {
+// Map the user's marquee (CSS px in the page viewport) to device px in the clean screenshot.
+// The scale comes from the screenshot itself (image px / viewport CSS px) when the overlay
+// reports its viewport size — window.devicePixelRatio can drift from the captured image (window
+// dragged to another display between capture and release). The rect is intersected with the
+// image, so a drag that ran off an edge (negative clientX/Y) keeps its far edge instead of
+// shifting the whole selection. Pure — unit-tested.
+function regionToDeviceRect(rect, imgW, imgH, view, dpr) {
+  const sx = view && view.w > 0 ? imgW / view.w : (dpr || 1);
+  const sy = view && view.h > 0 ? imgH / view.h : (dpr || 1);
+  const x0 = Math.max(0, Math.min(imgW, Math.round(rect.x * sx)));
+  const y0 = Math.max(0, Math.min(imgH, Math.round(rect.y * sy)));
+  const x1 = Math.max(0, Math.min(imgW, Math.round((rect.x + rect.w) * sx)));
+  const y1 = Math.max(0, Math.min(imgH, Math.round((rect.y + rect.h) * sy)));
+  return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
+}
+
+// Crop the clean screenshot to the user's marquee. Returns a PNG Blob + dims.
+async function cropToRegion(dataUrl, rect, dpr, view) {
   const bmp = await bitmapFromDataUrl(dataUrl);
-  const sx = Math.max(0, Math.round(rect.x * dpr));
-  const sy = Math.max(0, Math.round(rect.y * dpr));
-  const sw = Math.min(bmp.width - sx, Math.round(rect.w * dpr));
-  const sh = Math.min(bmp.height - sy, Math.round(rect.h * dpr));
-  const canvas = new OffscreenCanvas(Math.max(1, sw), Math.max(1, sh));
-  canvas.getContext("2d").drawImage(bmp, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  const r = regionToDeviceRect(rect, bmp.width, bmp.height, view, dpr);
+  if (r.w < 1 || r.h < 1) { bmp.close(); throw new Error("The selected region is outside the page."); }
+  const canvas = new OffscreenCanvas(r.w, r.h);
+  canvas.getContext("2d").drawImage(bmp, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
   bmp.close();
   const blob = await canvas.convertToBlob({ type: "image/png" });
   return { blob, mime: "image/png", width: canvas.width, height: canvas.height };
@@ -239,6 +252,17 @@ function pageRestore(scrollY, winY) {
 }
 
 /* ---------- full-page scroll-and-stitch ---------- */
+// Where one tile lands in the stitched canvas, in device px. Both edges are rounded from CSS px
+// (not "round(top) + round(height)"), so consecutive tiles butt exactly at fractional DPRs
+// (1.25, 1.5, 2.625) instead of leaving a transparent 1px seam; the source height is clamped to
+// what the captured tile actually has below the scroller's top. Pure — unit-tested.
+function tileSlice(ay, vh, fullH, dpr, srcY, bmpH) {
+  const dy = Math.round(ay * dpr);
+  const end = Math.round(Math.min(ay + vh, fullH) * dpr);
+  const h = Math.max(0, Math.min(end - dy, bmpH - srcY));
+  return { dy, h };
+}
+
 async function captureFullPage(tab) {
   const tabId = tab.id;
   const exec = async (func, args) => {
@@ -278,11 +302,14 @@ async function captureFullPage(tab) {
       // headers that only become fixed once scrolled). The top tile keeps them, so each shows once.
       // Run after the settle (so the site's own scroll handler has applied), just before capture.
       if (ay > 0) { await exec(pageHideFixedNow); await sleep(80); }
+      // captureVisibleTab reads whatever tab is in front of the window. If the user switched tabs
+      // mid-stitch we'd silently splice another page into this one — stop instead.
+      const cur = await chrome.tabs.get(tabId).catch(() => null);
+      if (!cur || !cur.active || cur.windowId !== tab.windowId) throw new Error("Full-page capture stopped because the tab was switched or closed. Keep the tab in front while it scrolls.");
       const bmp = await bitmapFromDataUrl(await captureVisibleRetry(tab.windowId));
-      const sliceDev = Math.max(1, Math.round(Math.min(m.vh, fullH - ay) * dpr));
-      const dy = Math.round(ay * dpr);
+      const { dy, h: sliceDev } = tileSlice(ay, m.vh, fullH, dpr, srcY, bmp.height);
       // Crop each tile to the scroller's on-screen region (full viewport when scrolling the window).
-      ctx.drawImage(bmp, srcX, srcY, widthDev, sliceDev, 0, dy, widthDev, sliceDev);
+      if (sliceDev > 0) ctx.drawImage(bmp, srcX, srcY, widthDev, sliceDev, 0, dy, widthDev, sliceDev);
       bmp.close();
       bottomDev = Math.max(bottomDev, dy + sliceDev);
       if (ay + m.vh >= fullH - 1) break;
@@ -325,13 +352,18 @@ async function startSnip(mode) {
 
   const tab = await getActiveTab();
   if (!tab || !tab.url || RESTRICTED.test(tab.url)) {
-    await openEditor({ error: "This page can't be captured (browser/system pages are off-limits). Try “Snip screen” instead, or open a normal web page." });
+    await openEditor({ error: "This page can't be captured (browser/system pages are off-limits). Try “Screen or window” instead, or open a normal web page." });
     return;
   }
   const source = hostOf(tab.url) || tab.title || "page";
 
   try {
     if (mode === "region") {
+      // A second trigger (shortcut pressed twice) while the marquee is already up would capture the
+      // dimmed overlay itself and swap it in as the "clean" shot. The overlay's isolated world is
+      // shared with executeScript, so ask it first.
+      const probe = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => !!window.__SNIP_OVERLAY_ACTIVE }).catch(() => null);
+      if (probe && probe[0] && probe[0].result) return;
       const dataUrl = await captureVisibleRetry(tab.windowId);
       pendingRegion.set(tab.id, { dataUrl, source });
       // Pass the clean shot into the page's isolated world, then inject the overlay.
@@ -373,14 +405,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "snip-overlay-selected") {
     const tabId = sender.tab && sender.tab.id;
     const ctx = tabId != null ? pendingRegion.get(tabId) : null;
-    if (!ctx) { sendResponse({ ok: false }); return false; }
+    if (!ctx) {
+      // The clean shot is gone (e.g. the worker was restarted). Say so instead of silently
+      // swallowing the user's selection.
+      openEditor({ error: "That region snip expired before it was selected. Please snip again." }).catch(() => {});
+      sendResponse({ ok: false });
+      return false;
+    }
     pendingRegion.delete(tabId);
-    cropToRegion(ctx.dataUrl, msg.rect, msg.dpr || 1)
+    cropToRegion(ctx.dataUrl, msg.rect, msg.dpr || 1, msg.view)
       .then((snip) => stashAndOpen(snip, ctx.source, "region"))
       .then(() => sendResponse({ ok: true }))
       .catch((e) => openEditor({ error: String((e && e.message) || e) }).then(() => sendResponse({ ok: false })));
     return true;
   }
+
+  // Keep-alive from an open overlay: any extension event resets the worker's idle timer, so the
+  // in-memory clean shot (pendingRegion) survives a selection that takes longer than ~30s.
+  if (msg.type === "snip-overlay-ping") { sendResponse({ ok: pendingRegion.has(sender.tab && sender.tab.id) }); return false; }
 
   if (msg.type === "snip-overlay-cancel") {
     const tabId = sender.tab && sender.tab.id;
@@ -392,5 +434,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // Toolbar/keyboard shortcut → region snip (the snipping-tool muscle memory).
 chrome.commands.onCommand.addListener((command) => {
-  if (command === "snip-region") startSnip("region");
+  if (command === "snip-region") startSnip("region").catch((e) => openEditor({ error: String((e && e.message) || e) }).catch(() => {}));
 });

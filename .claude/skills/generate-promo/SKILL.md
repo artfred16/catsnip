@@ -28,7 +28,7 @@ page styled by `promo/promo.css`; `promo/shoot.sh` renders each to a PNG with he
 | File | Tile |
 | --- | --- |
 | `promo/01-region.html` | "Snip any region in a drag" — page with the selection marquee. |
-| `promo/02-annotate.html` | "Mark it up in seconds" — editor with arrow/box/text/highlight/blur. |
+| `promo/02-annotate.html` | "Mark it up, step by step" — editor with numbered steps + arrow/box/text/highlight/blur. |
 | `promo/03-frame.html` | "Make it look great" — a snip on a gradient background frame. |
 | `promo/04-grabtext.html` | "Grab text off any image" — text selected on the image. |
 | `promo/05-desktop.html` | "Capture anything — even outside the browser" — desktop/app capture. |
@@ -36,7 +36,8 @@ page styled by `promo/promo.css`; `promo/shoot.sh` renders each to a PNG with he
 ## Editing
 
 - Shared look (brand gradient, window chrome, mock page, annotation styles) lives in
-  `promo/promo.css`. The indigo gradient matches the extension icon (`icons/gen_icons.py`).
+  `promo/promo.css`. The blue gradient (`--brand`/`--brand-dark`) matches the icon tile in
+  `icons/icon.svg`; `--accent` is the icon's yellow.
 - Each scene is plain HTML using those classes; tweak copy/layout there and re-run `shoot.sh`.
 - Review a result by opening the PNG (e.g. the editor preview) — iterate scene → render → look.
 - Keep headlines short and high-contrast; the store crops/realigns thumbnails, so keep the key

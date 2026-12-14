@@ -15,18 +15,23 @@ overview and `GUIDELINES.md` for development conventions.
 - **No runtime network access of any kind.** Everything happens locally in the browser,
   including OCR (the Tesseract engine is vendored under `lib/tesseract/`). This is a hard
   invariant — see [Invariants](#invariants--do-not-break).
-- `node` is used *only* by `build.sh` (to read `version` from `manifest.json`). `python3`
-  powers the icon tooling. `fetch-ocr.sh` (curl) vendors the OCR engine once. None of these
-  are runtime dependencies of the extension.
-- There is **no test suite** — verify changes manually (see `GUIDELINES.md`).
-- Current version: `manifest.json` → `version` (currently `1.0.0`).
+- `node` is used by `build.sh` (to read `version` from `manifest.json`) and to run the unit
+  tests. Icons are hand-written SVGs rasterized via the LogoLoom MCP kit (or headless Chrome +
+  `sips`). `fetch-ocr.sh` (curl) vendors the OCR engine once. None of these are runtime
+  dependencies of the extension.
+- **Unit tests:** `node --test` (Node's built-in runner, zero deps). `test/harness.js` loads the
+  shipped scripts as-is into a `node:vm` context with `chrome.*` + DOM stubs and pulls out their
+  functions — no build, no export plumbing. Cover pure logic (crop/region math, stitching, history,
+  step markers) there; still smoke-test real capture by hand (see `GUIDELINES.md`).
+- Current version: `manifest.json` → `version` (currently `1.1.0`).
 
 ## Commands
 
 | Task | Command | Output |
 | --- | --- | --- |
 | Package the Web Store zip | `./build.sh` | `dist/snip-v<version>.zip` |
-| Regenerate icons | `python3 icons/gen_icons.py` | `icons/icon{16,32,48,128}.png` |
+| Run the unit tests | `node --test` | `test/*.test.js` (pass/fail) |
+| Regenerate icons | LogoLoom kit, or `./icons/render-icons.sh` (fallback) | `icons/icon{16,32,48,128}.png` |
 | Vendor the OCR engine (one-time) | `./fetch-ocr.sh` | `lib/tesseract/*` |
 
 Each has a matching skill in `.claude/skills/` — see [Skills](#skills). Cutting a release
@@ -43,7 +48,8 @@ Each has a matching skill in `.claude/skills/` — see [Skills](#skills). Cuttin
 | `editor.html/.css/.js` | **Editor tab.** Claims the snip (or captures a desktop frame here), then crop / annotate / OCR / gallery / copy / save / ZIP. | `addSnip`, `render`, `flatten`, `drawOp`, `applyCrop`, `runOCR`, `captureDesktop`, history (`pushHistory`/`undo`/`redo`) |
 | `lib/jszip.min.js` | **Vendored** ZIP lib for "Save all". No network/CDN. | — |
 | `lib/tesseract/*` | **Vendored** OCR engine + English model (via `fetch-ocr.sh`; gitignored). Loaded only from local URLs. | — |
-| `icons/gen_icons.py` | Dependency-free generator for the indigo cat-face icon. | `snip_pixel`, `make`, `png` |
+| `icons/icon.svg`, `icons/icon-16.svg` | Hand-written icon sources (white cat head in corner brackets + yellow scissors; simplified 16px variant). `render-icons.sh` is the no-MCP rasterizer. | — |
+| `test/*.test.js`, `test/harness.js` | `node --test` unit tests; the harness runs the real scripts in a `vm` with stubs. | `load`, `chromeStub`, `anything` |
 | `build.sh` | Packages a whitelisted Web Store zip (manifest at root). | — |
 
 ## The four capture modes (the most important behavior)
@@ -96,6 +102,12 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   leaks into exports/OCR. `pushHistory` records one undo step per discrete edit; selection is
   cleared on undo/redo/`setActive`/`applyCrop`/tool-switch.
 - **Blur/redact** samples `snip.base` (the original pixels), so it genuinely obscures content.
+- **Numbered steps** (`step` tool, key N): each click drops `{type:"step", x, y, r, color}` (center +
+  radius; `r = stepRadius(width)`) and the tool stays active. The **number is not stored** — it's
+  the op's position among step ops (`stepNumbers`, computed in `drawContent`), so deleting one
+  renumbers the rest and undo/redo can't create duplicates. Digits use `contrastText(color)`.
+- **OCR results are tied to a history snapshot** (`ocrStillValid`): if the snip was edited while
+  OCR ran, the result is dropped rather than cached (it could resurrect text that was just blurred).
 - **Crop** bakes the current annotations into a new, smaller `base` and clears the op list;
   undo restores the previous `base` + ops (history snapshots hold a `base` reference + a deep
   copy of the ops).
@@ -139,7 +151,9 @@ If a change would touch any of these, call it out explicitly rather than landing
 Project skills live in `.claude/skills/` (each is a `SKILL.md`):
 
 - **`package-extension`** — run `build.sh` to produce the Web Store zip.
-- **`regenerate-icons`** — regenerate the marquee icon from `icons/gen_icons.py`.
+- **`regenerate-icons`** — rasterize `icons/icon.svg` / `icon-16.svg` via LogoLoom (`optimize_svg` →
+  `export_brand_kit`), or `icons/render-icons.sh` as a fallback.
+- **`generate-promo`** — render the 1280×800 Web Store screenshots from `promo/*.html`.
 - **`fetch-ocr`** — vendor the Tesseract OCR engine into `lib/tesseract/` (offline OCR).
 - **`cut-release`** — bump version → write `docs/releases/v<version>.md` → build → tag →
   publish a GitHub release.
