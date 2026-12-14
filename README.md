@@ -129,4 +129,9 @@ JSZip 3.10 · Tesseract.js 5 (vendored, offline).
 
 ## Author
 
-Made by [artfred16](https://artfred16.github.io).
+Made by artfred16. Download page: [artfred16.github.io/releases/catsnip](https://artfred16.github.io/releases/catsnip/).
+
+## Support
+
+The app is free, with no ads and no tracking. If it saves you time, you can
+[☕ buy me a coffee](https://buymeacoffee.com/artfred16). Thank you!
