@@ -50,6 +50,7 @@ Each has a matching skill in `.claude/skills/` — see [Skills](#skills). Cuttin
 | `lib/tesseract/*` | **Vendored** OCR engine + English model (via `fetch-ocr.sh`; gitignored). Loaded only from local URLs. | — |
 | `icons/icon.svg`, `icons/icon-16.svg` | Hand-written icon sources (white cat head in corner brackets + yellow scissors; simplified 16px variant). `render-icons.sh` is the no-MCP rasterizer. | — |
 | `test/*.test.js`, `test/harness.js` | `node --test` unit tests; the harness runs the real scripts in a `vm` with stubs. | `load`, `chromeStub`, `anything` |
+| `about.html/.css/.js` | **About page**, opened in a tab from the popup footer: icon, tagline, version (from the manifest), Buy me a coffee, releases page, portfolio. Static links only. | — |
 | `build.sh` | Packages a whitelisted Web Store zip (manifest at root). | — |
 
 ## The four capture modes (the most important behavior)
