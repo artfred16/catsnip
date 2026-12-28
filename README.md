@@ -1,13 +1,20 @@
-# Catsnip ✂️
+<img src="icons/icon128.png" width="96" height="96" alt="Catsnip icon">
 
-*Grab anything on your screen — inside or outside the browser — then mark it up and save.*
+# Catsnip
 
-A Chrome extension (Manifest V3) that captures a **dragged region**, the **visible tab**, a
-**full scrollable page**, or **any screen / app window** (even with the browser hidden), then
-lets you **crop, annotate, OCR, copy, and save** — all locally. Nothing ever leaves your
-device.
+**Snip it. Mark it. Grab the text.**
 
-![icon](icons/icon128.png)
+A Chrome extension that captures a region, the visible tab, a full scrolling page, or any screen or app window. Then crop it, mark it up, copy the text off the image, and save or copy the result. Everything happens on your device.
+
+**[Add to Chrome](https://chromewebstore.google.com/detail/catsnip/nifgllnmdmdcichojnikejecmgllmbkg)** (also for Edge and Brave) · [Download page and install guide](https://artfred16.github.io/releases/catsnip/) · [Buy me a coffee](https://buymeacoffee.com/artfred16)
+
+<img src="https://artfred16.github.io/releases/assets/img/catsnip/01-region.jpg" width="100%" alt="Dragging a region on a web page">
+
+<p>
+  <img src="https://artfred16.github.io/releases/assets/img/catsnip/02-annotate.jpg" width="32%" alt="Editor with a box, an arrow, text and numbered steps">
+  <img src="https://artfred16.github.io/releases/assets/img/catsnip/03-frame.jpg" width="32%" alt="A snip on a gradient background with rounded corners">
+  <img src="https://artfred16.github.io/releases/assets/img/catsnip/04-grabtext.jpg" width="32%" alt="Selecting recognized text on a screenshot">
+</p>
 
 ## Features
 
@@ -68,6 +75,8 @@ overlay and the screen picker both force. The editor tab is stable, hosts the de
 capture, and is where the canvas, clipboard, and downloads share one context.
 
 ## Install (unpacked)
+
+Only needed to run the source. To just use Catsnip, [add it from the Chrome Web Store](https://chromewebstore.google.com/detail/catsnip/nifgllnmdmdcichojnikejecmgllmbkg).
 
 1. (Once, for OCR) run `./fetch-ocr.sh` to vendor the offline OCR engine into `lib/tesseract/`.
    You can skip this — everything else works without it, and the editor will tell you OCR
