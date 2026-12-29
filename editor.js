@@ -46,6 +46,9 @@ let draft = null;            // new annotation being drawn (uncommitted)
 let interaction = null;      // an in-progress move/resize of the selected annotation
 let textEditor = null;       // { opId, isNew, x, y, color, size } while the inline text box is open
 let ocrRunToken = 0;         // invalidates an in-flight Grab-text OCR when the user exits/switches
+// Pixel budgets for very tall pages (a snip itself is at most 64M px, see MAX_AREA in background.js).
+const MAX_OUT_AREA = 128 * 1024 * 1024;  // framed picture: the frame's padding shrinks to stay inside it
+const MAX_VIEW_AREA = 48 * 1024 * 1024;  // on-screen canvas: above this it is drawn smaller; exports are not
 const HANDLE = 7;            // selection-handle half-size, in SCREEN px
 const objectUrls = new Map(); // download id -> blob url (revoked when the download settles)
 
@@ -135,7 +138,7 @@ function pushHistory(snip) {
 }
 function restore(snip, snap) { snip.base = snap.base; snip.annotations = snap.ann.map(cloneOp); snip.ocrLines = null; snip.ocrText = ""; }
 
-function addSnip({ base, mode, source, truncated }) {
+function addSnip({ base, mode, source, truncated, reduced }) {
   const snip = { id: uid(), name: defaultName(source, mode), mode, source, base, annotations: [], history: [], histIndex: -1, ocrText: "", truncated: !!truncated };
   snip.history = [snapshot(snip)];
   snip.histIndex = 0;
@@ -147,6 +150,7 @@ function addSnip({ base, mode, source, truncated }) {
   updateUndoRedo();
   $("#ocr-text").value = "";
   if (truncated) toast("Page was too large to capture fully — the bottom was cut off.", "err");
+  else if (reduced) toast("Very long page — saved less sharp so that all of it fits.");
 }
 function setActive(id) {
   hideTextEditor();
@@ -228,14 +232,22 @@ function drawText(ctx, o) {
   ctx.restore();
 }
 /* ---------- numbered step markers ----------
- * A "step" op is a filled, numbered circle {x, y (center), r, color}. Its number is NOT stored:
- * it is the op's 1-based position among the snip's step ops, so deleting step 2 renumbers 3→2
- * and undo/redo/reorder can never leave duplicates or gaps. */
-function stepNumbers(ops) {
-  const m = new Map();
-  let n = 0;
-  for (const o of ops) if (o.type === "step") m.set(o.id, ++n);
-  return m;
+ * A "step" op is a filled, numbered circle {x, y (center), r, color, seq}. Its number is NOT
+ * stored: it is the op's rank by `seq` among the snip's step ops, so deleting step 2 renumbers 3→2
+ * and undo/redo/reorder can never leave duplicates or gaps. `seq` is separate from the array order
+ * because that is the paint order: renumbering a marker must not lift it over (or under) a shape. */
+function stepOrder(ops) { return ops.filter((o) => o.type === "step").sort((a, b) => (a.seq || 0) - (b.seq || 0)); }
+function stepNumbers(ops) { return new Map(stepOrder(ops).map((o, i) => [o.id, i + 1])); }
+function nextStepSeq(ops) { return ops.reduce((m, o) => (o.type === "step" ? Math.max(m, o.seq || 0) : m), 0) + 1; }
+// Give a marker number n (clamped to 1…count) by moving it to that place in the order; the markers
+// in between shift by one. Returns false if it already had that number.
+function moveStep(ops, id, n) {
+  const steps = stepOrder(ops), from = steps.findIndex((o) => o.id === id);
+  const to = Math.max(1, Math.min(steps.length, n)) - 1;
+  if (from < 0 || from === to) return false;
+  steps.splice(to, 0, steps.splice(from, 1)[0]);
+  steps.forEach((o, i) => { o.seq = i + 1; });
+  return true;
 }
 function stepRadius(width) { return 8 + width * 3; }       // the Size slider (1–28) → radius px
 // Dark or white digits, whichever reads better on the marker's fill (WCAG relative luminance).
@@ -246,12 +258,18 @@ function contrastText(hex) {
   const L = 0.2126 * lin(parseInt(m[1], 16)) + 0.7152 * lin(parseInt(m[2], 16)) + 0.0722 * lin(parseInt(m[3], 16));
   return L > 0.4 ? "#111827" : "#ffffff";
 }
+// Canvas shadows ignore the context's scale, so apply it here: the on-screen canvas and thumbnails
+// can be drawn smaller than the export and must look the same.
+function setShadow(ctx, color, blur, offsetY) {
+  const s = ctx.getTransform().a;
+  ctx.shadowColor = color; ctx.shadowBlur = blur * s; ctx.shadowOffsetY = offsetY * s;
+}
 function drawStep(ctx, o, n) {
   ctx.save();
   ctx.beginPath();
   ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
   ctx.fillStyle = o.color;
-  ctx.shadowColor = "rgba(15,23,42,0.35)"; ctx.shadowBlur = o.r * 0.35; ctx.shadowOffsetY = o.r * 0.08;
+  setShadow(ctx, "rgba(15,23,42,0.35)", o.r * 0.35, o.r * 0.08);
   ctx.fill();
   ctx.shadowColor = "transparent";
   ctx.lineWidth = Math.max(2, o.r * 0.14);
@@ -310,7 +328,10 @@ function frameMetrics(snip) {
   // Anchor padding to the long edge for normal aspect ratios, but cap it at half the short
   // edge so a panoramic/very-tall strip isn't dwarfed by a huge band of background.
   const longPad = Math.round(Math.max(snip.base.width, snip.base.height) * state.frame.paddingRatio);
-  const pad = Math.min(longPad, Math.round(Math.min(snip.base.width, snip.base.height) * 0.5));
+  // Solving (w + 2·pad)(h + 2·pad) = MAX_OUT_AREA for pad gives the last bound.
+  const sum = snip.base.width + snip.base.height;
+  const room = Math.floor((Math.sqrt(sum * sum - 4 * (snip.base.width * snip.base.height - MAX_OUT_AREA)) - sum) / 4);
+  const pad = Math.max(0, Math.min(longPad, Math.round(Math.min(snip.base.width, snip.base.height) * 0.5), room));
   const radius = Math.round(Math.min(snip.base.width, snip.base.height) * state.frame.radiusRatio);
   return { pad, radius, outW: snip.base.width + pad * 2, outH: snip.base.height + pad * 2 };
 }
@@ -353,9 +374,7 @@ function paintSnip(ctx, snip, withDraft) {
   drawBackground(ctx, fm);
   ctx.save();
   if (state.frame.shadow) {
-    ctx.shadowColor = "rgba(15,23,42,0.30)";
-    ctx.shadowBlur = Math.max(8, fm.pad * 0.5);
-    ctx.shadowOffsetY = Math.max(2, fm.pad * 0.18);
+    setShadow(ctx, "rgba(15,23,42,0.30)", Math.max(8, fm.pad * 0.5), Math.max(2, fm.pad * 0.18));
   }
   roundRectPath(ctx, fm.pad, fm.pad, snip.base.width, snip.base.height, fm.radius);
   ctx.fillStyle = "#ffffff";           // opaque backing so the shadow shows and corners clip cleanly
@@ -373,11 +392,24 @@ function render() {
   const snip = active();
   if (!snip) return;
   const fm = frameMetrics(snip);
-  if (view.width !== fm.outW || view.height !== fm.outH) { view.width = fm.outW; view.height = fm.outH; }
-  vctx.clearRect(0, 0, view.width, view.height);
+  const s = Math.min(1, Math.sqrt(MAX_VIEW_AREA / (fm.outW * fm.outH)));
+  const vw = Math.round(fm.outW * s), vh = Math.round(fm.outH * s);
+  if (view.width !== vw || view.height !== vh) { view.width = vw; view.height = vh; }
+  vctx.setTransform(vw / fm.outW, 0, 0, vh / fm.outH, 0, 0);   // drawing code keeps using picture px
+  vctx.save();
+  if (busy()) {
+    // Mid-drag, repaint only the part on screen: a very tall picture takes too long to repaint whole
+    // on every pointer move. The render that ends the drag paints all of it.
+    const r = view.getBoundingClientRect(), k = fm.outH / r.height, margin = 200;
+    vctx.beginPath();
+    vctx.rect(0, Math.floor((-r.top - margin) * k), fm.outW, Math.ceil((window.innerHeight + margin * 2) * k));
+    vctx.clip();
+  }
+  vctx.clearRect(0, 0, fm.outW, fm.outH);
   paintSnip(vctx, snip, true);
   const sel = selectedOp();
   if (sel && state.tool === "select" && !draft && !textEditor) drawSelection(vctx, snip, sel);
+  vctx.restore();
 }
 
 // Content only (base + annotations), no frame — used for OCR so the engine isn't fed the
@@ -399,12 +431,13 @@ function compose(snip) {
 
 /* ---------- gallery ---------- */
 function thumbURL(snip) {
-  const c = compose(snip);
-  const tw = 180, scale = tw / c.width;
-  let sh = c.height, th = Math.round(sh * scale);
-  if (th > 400) { th = 400; sh = Math.round(400 / scale); }
-  const t = document.createElement("canvas"); t.width = tw; t.height = Math.max(1, th);
-  t.getContext("2d").drawImage(c, 0, 0, c.width, sh, 0, 0, tw, th);
+  // Painted straight at thumbnail size: composing the full picture first froze tall snips for a
+  // second after every edit.
+  const fm = frameMetrics(snip), tw = 180, scale = tw / Math.max(1, fm.outW);
+  const t = document.createElement("canvas"); t.width = tw; t.height = Math.max(1, Math.min(400, Math.round(fm.outH * scale)));
+  const ctx = t.getContext("2d");
+  ctx.scale(scale, scale);
+  paintSnip(ctx, snip, false);
   return t.toDataURL("image/png");
 }
 function renderGallery() {
@@ -443,7 +476,8 @@ function renderGallery() {
 function opById(id) { const s = active(); return s ? s.annotations.find((o) => o.id === id) : null; }
 function selectedOp() { return state.selectedId ? opById(state.selectedId) : null; }
 // Content pixels per on-screen pixel — so handles/hit-tolerance are a constant SCREEN size.
-function scaleFactor() { const r = view.getBoundingClientRect(); return r.width ? view.width / r.width : 1; }
+// (From the picture's width, not view.width: a very tall snip's canvas is smaller than the picture.)
+function scaleFactor() { const r = view.getBoundingClientRect(), w = frameMetrics(active()).outW; return r.width && w ? w / r.width : 1; }
 
 function measureText(o) {
   vctx.save();
@@ -584,14 +618,17 @@ function drawSelection(ctx, snip, o) {
 // image regardless of the frame.
 function canvasPoint(e) {
   const r = view.getBoundingClientRect();
-  const fx = (e.clientX - r.left) * (view.width / r.width);
-  const fy = (e.clientY - r.top) * (view.height / r.height);
   const fm = frameMetrics(active());
+  const fx = (e.clientX - r.left) * (fm.outW / r.width);
+  const fy = (e.clientY - r.top) * (fm.outH / r.height);
   return { x: fx - fm.pad, y: fy - fm.pad };
 }
 function onPointerDown(e) {
   const snip = active();
   if (!snip || e.button !== 0 || state.textSelect) return;   // Grab-text mode owns the pointer (text selection)
+  // A number typed but not confirmed belongs to the marker selected until now — the field's own
+  // blur comes after this handler has already moved the selection.
+  if (document.activeElement === $("#step-num")) commitStepNumber();
   const p = canvasPoint(e);
 
   // SELECT tool: grab a handle (resize), an element (move), or empty space (deselect).
@@ -626,7 +663,7 @@ function onPointerDown(e) {
   }
   if (state.tool === "step") {
     // One click = one marker; the tool stays active so 1, 2, 3… can be dropped in a row.
-    snip.annotations.push({ id: uid(), type: "step", color: state.color, r: stepRadius(state.width), x: p.x, y: p.y });
+    snip.annotations.push({ id: uid(), type: "step", color: state.color, r: stepRadius(state.width), x: p.x, y: p.y, seq: nextStepSeq(snip.annotations) });
     pushHistory(snip);
     render();
     renderGallery();
@@ -725,6 +762,12 @@ function onDblClick(e) {
       beginTextEdit(o, false);
       return;
     }
+    if (o.type === "step" && hitOp(o, p)) {
+      state.selectedId = o.id;
+      updateSelectionUI();
+      $("#step-num").focus(); $("#step-num").select();
+      return;
+    }
   }
 }
 
@@ -736,7 +779,7 @@ function autoSizeTextEditor(el) {
 }
 function positionTextEditor(el, x, y, size) {
   const fm = frameMetrics(active());
-  const ds = (view.getBoundingClientRect().width / view.width) || 1;  // CSS px per content px
+  const ds = (view.getBoundingClientRect().width / fm.outW) || 1;  // CSS px per content px
   el.style.left = (view.offsetLeft + (x + fm.pad) * ds) + "px";
   // drawText paints with textBaseline "top", but the textarea's line-height (1.25) insets the
   // first line by the half-leading — lift the box by that so typed glyphs land exactly where
@@ -849,6 +892,39 @@ function updateUndoRedo() {
 function updateSelectionUI() {
   const del = $("#del-sel");
   if (del) del.disabled = !selectedOp();
+  updateStepField();
+}
+// The Step field shows the selected marker's number. Like Delete it is disabled, not hidden, when it
+// doesn't apply: appearing on selection would re-wrap the toolbar and shift the canvas mid-click.
+function updateStepField() {
+  const el = $("#step-num"), o = selectedOp(), on = !!o && o.type === "step";
+  if (!on && document.activeElement === el) el.blur();
+  el.disabled = !on;
+  const nums = on ? stepNumbers(active().annotations) : null;
+  el.max = on ? nums.size : 1;
+  el.value = on ? nums.get(o.id) : "";
+}
+function commitStepNumber() {
+  const snip = active(), o = selectedOp();
+  if (!snip || !o || o.type !== "step") return;
+  const n = parseInt($("#step-num").value, 10);
+  if (Number.isFinite(n) && moveStep(snip.annotations, o.id, n)) { pushHistory(snip); render(); renderGallery(); }
+  updateStepField();   // shows the clamped number, or the old one if what was typed isn't a number
+}
+// [ and ] walk the markers in number order, so they can be picked without the mouse.
+function selectStepBy(delta) {
+  const snip = active(); if (!snip || busy()) return;
+  const steps = stepOrder(snip.annotations); if (!steps.length) return;
+  const at = steps.findIndex((s) => s.id === state.selectedId);
+  const o = steps[at < 0 ? (delta > 0 ? 0 : steps.length - 1) : (at + delta + steps.length) % steps.length];
+  selectTool("select");
+  state.selectedId = o.id;
+  syncStyleToSelection();
+  updateSelectionUI();
+  render();
+  const r = view.getBoundingClientRect(), fm = frameMetrics(snip);
+  const y = r.top + (o.y + fm.pad) * (r.height / fm.outH);
+  if (y < 160 || y > window.innerHeight - 60) window.scrollBy(0, y - window.innerHeight / 2);  // 160 ≈ sticky toolbar
 }
 // Reflect the selected element's style in the color/size controls.
 function syncStyleToSelection() {
@@ -865,7 +941,7 @@ function syncStyleToSelection() {
 
 /* ---------- toolbar ---------- */
 const HINTS = {
-  select: "Click an element to select. Drag to move, drag a handle to resize, Delete to remove. Double-click text to edit.",
+  select: "Click an element to select. Drag to move, drag a handle to resize, Delete to remove. Double-click text or a step number to edit it.",
   crop: "Drag to crop. The selection becomes the new image.",
   arrow: "Drag to draw an arrow.",
   rect: "Drag to draw a rectangle.",
@@ -874,7 +950,7 @@ const HINTS = {
   highlight: "Drag to highlight.",
   text: "Click where you want text, then type. Enter confirms · Shift+Enter for a new line · Esc cancels.",
   blur: "Drag over anything you want to blur / redact.",
-  step: "Click to drop numbered markers (1, 2, 3…). Deleting one renumbers the rest.",
+  step: "Click to drop numbered markers (1, 2, 3…). To change a number, select the marker and type the new one; the rest renumber.",
 };
 function selectTool(tool) {
   exitTextSelect();           // picking a tool leaves Grab-text mode (and cancels in-flight OCR)
@@ -1054,22 +1130,68 @@ function ocrStatus(msg, isError) {
   el.textContent = msg;
   el.className = "status-text small" + (isError ? " error" : "");
 }
+// Tesseract refuses a picture side over 32767 px, so a very tall snip is read in bands. Each band
+// ends on the emptiest rows near its limit, so that no line of text is cut in half.
+const OCR_BAND = 16384, OCR_SEEK = 600;
+// Middle of the longest run of rows with the least "ink" (left-to-right colour changes) in an
+// RGBA block. Pure — unit-tested.
+function quietRow(data, w, h) {
+  const ink = new Uint32Array(h);
+  let min = Infinity;
+  for (let y = 0; y < h; y++) {
+    for (let i = y * w * 4 + 4, end = (y + 1) * w * 4; i < end; i += 4) {
+      if (Math.abs(data[i] - data[i - 4]) + Math.abs(data[i + 1] - data[i - 3]) + Math.abs(data[i + 2] - data[i - 2]) > 48) ink[y]++;
+    }
+    min = Math.min(min, ink[y]);
+  }
+  let best = 0, len = 0;
+  for (let y = 0, start = 0; y < h; y++) {
+    if (ink[y] !== min) { start = y + 1; continue; }
+    if (y - start + 1 > len) { len = y - start + 1; best = start + (len >> 1); }
+  }
+  return best;
+}
+function ocrBands(canvas) {
+  const { width: w, height: h } = canvas, bands = [];
+  let y = 0;
+  while (h - y > OCR_BAND) {
+    const from = y + OCR_BAND - OCR_SEEK;
+    const end = from + quietRow(canvas.getContext("2d").getImageData(0, from, w, OCR_SEEK).data, w, OCR_SEEK);
+    bands.push({ y, h: end - y });
+    y = end;
+  }
+  bands.push({ y, h: h - y });
+  return bands;
+}
 // Shared recognizer — used by both the side panel (runOCR) and the in-image Grab-text mode.
 // Throws Error("missing") if the engine isn't vendored. OEM 1 = LSTM_ONLY → loads the "-lstm"
 // core variant (fetch-ocr.sh vendors exactly those). All paths are local; workerBlobURL is off
 // (a blob: worker would violate the extension CSP).
 async function ocrRecognize(image, onProgress) {
   await loadTesseract();
+  const bands = ocrBands(image);
+  let done = 0;
   const worker = await Tesseract.createWorker("eng", 1, {
     workerPath: chrome.runtime.getURL("lib/tesseract/worker.min.js"),
     corePath: chrome.runtime.getURL("lib/tesseract/"),
     langPath: chrome.runtime.getURL("lib/tesseract/"),
     workerBlobURL: false,
-    logger: (m) => { if (m.status === "recognizing text" && onProgress) onProgress(m.progress || 0); },
+    logger: (m) => { if (m.status === "recognizing text" && onProgress) onProgress((done + (m.progress || 0)) / bands.length); },
   });
   try {
-    const { data } = await worker.recognize(image, {}, { text: true, blocks: true });
-    return data;
+    const text = [], lines = [];
+    for (const b of bands) {
+      let part = image;
+      if (bands.length > 1) {
+        part = document.createElement("canvas"); part.width = image.width; part.height = b.h;
+        part.getContext("2d").drawImage(image, 0, -b.y);
+      }
+      const { data } = await worker.recognize(part, {}, { text: true, blocks: true });
+      text.push((data.text || "").trim());
+      for (const ln of extractLines(data)) lines.push({ ...ln, y0: ln.y0 + b.y, y1: ln.y1 + b.y });
+      done++;
+    }
+    return { text: text.filter(Boolean).join("\n"), lines };
   } finally { await worker.terminate(); }
 }
 // Flatten Tesseract output to lines with bounding boxes (content-space px). Handles both the
@@ -1101,7 +1223,7 @@ async function runOCR() {
   try {
     const data = await ocrRecognize(flatten(snip), (p) => { if (active() === snip) ocrStatus(`Recognizing… ${Math.round(p * 100)}%`); });
     const fresh = ocrStillValid(snip, snap);
-    if (fresh) { snip.ocrText = (data.text || "").trim(); snip.ocrLines = extractLines(data); }
+    if (fresh) { snip.ocrText = data.text; snip.ocrLines = data.lines; }
     // Only touch the panel if it still shows this snip (the user may have switched snips).
     if (active() === snip) {
       if (!fresh) ocrStatus("The snip changed while reading it — run Extract text again.", true);
@@ -1122,8 +1244,8 @@ function buildTextLayer(snip) {
   const layer = $("#text-layer");
   layer.innerHTML = "";
   const rect = view.getBoundingClientRect();
-  const ds = rect.width / view.width || 1;          // CSS px per content px
   const fm = frameMetrics(snip);
+  const ds = rect.width / fm.outW || 1;             // CSS px per content px
   layer.style.width = rect.width + "px";
   layer.style.height = rect.height + "px";
   layer.hidden = false;
@@ -1168,8 +1290,8 @@ async function enterTextSelect() {
         if (token === ocrRunToken) { exitTextSelect(); toast("The snip changed while reading it — try Grab text again.", "err"); }
         return;
       }
-      snip.ocrText = (data.text || "").trim();
-      snip.ocrLines = extractLines(data);
+      snip.ocrText = data.text;
+      snip.ocrLines = data.lines;
     } catch (e) {
       $("#grab-text").disabled = false;
       if (token === ocrRunToken) { $("#grab-text").classList.remove("active"); $("#text-select-bar").hidden = true; toast(ocrMissingMessage(e), "err"); }
@@ -1283,6 +1405,14 @@ function wireUp() {
   });
   $("#width").addEventListener("change", () => { saveSettings(); if (selectedOp()) pushHistory(active()); });
   $("#del-sel").addEventListener("click", deleteSelected);
+  const sn = $("#step-num");
+  sn.addEventListener("change", commitStepNumber);   // an arrow click/key
+  sn.addEventListener("blur", commitStepNumber);     // Enter or leaving the field ("change" misses a digit put there by onKey)
+  sn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); sn.blur(); }
+    else if (e.key === "Escape") { updateStepField(); sn.blur(); }
+    else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") sn.blur();   // the save that follows must include it
+  });
   document.querySelectorAll('input[name="format"]').forEach((r) => r.addEventListener("change", () => { if (r.checked) { state.format = r.value; saveSettings(); } }));
 
   // Background frame
@@ -1365,6 +1495,13 @@ function onKey(e) {
     return;
   }
   if ((e.key === "Delete" || e.key === "Backspace") && state.selectedId) { e.preventDefault(); deleteSelected(); return; }
+  if (e.key === "[" || e.key === "]") { selectStepBy(e.key === "]" ? 1 : -1); return; }
+  const sel = selectedOp();
+  if (sel && sel.type === "step" && /^[1-9]$/.test(e.key)) {   // start typing its new number
+    e.preventDefault();
+    $("#step-num").focus(); $("#step-num").value = e.key;
+    return;
+  }
   const map = { v: "select", c: "crop", a: "arrow", r: "rect", o: "ellipse", p: "pen", h: "highlight", t: "text", b: "blur", n: "step" };
   const tool = map[e.key.toLowerCase()];
   if (tool) selectTool(tool);
@@ -1395,7 +1532,7 @@ async function init() {
         return;
       }
       const base = await canvasFromBlob(rec.blob);
-      addSnip({ base, mode: rec.mode, source: rec.source, truncated: rec.truncated });
+      addSnip({ base, mode: rec.mode, source: rec.source, truncated: rec.truncated, reduced: rec.reduced });
       // The record is consumed (one-shot). Drop ?job= so a reload/restore lands on the chooser
       // instead of the misleading "expired" error.
       try { history.replaceState(null, "", location.pathname); } catch {}

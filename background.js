@@ -10,7 +10,7 @@
  *      overlay.js is injected so the user drags a marquee on the frozen image; we
  *      crop the clean shot (OffscreenCanvas) to the selected rectangle.
  *   2. VISIBLE  — captureVisibleTab of the current viewport, no overlay (crop in the editor).
- *   3. FULLPAGE — scroll-and-stitch the live tab into one tall image (capped at MAX_DIM).
+ *   3. FULLPAGE — scroll-and-stitch the live tab into one tall image (see planFullPage).
  *
  * The fourth mode, DESKTOP (screen / specific window — "outside the browser"), is captured
  * IN the editor tab via chrome.desktopCapture + getUserMedia (getUserMedia needs a DOM),
@@ -23,7 +23,10 @@
  * device. (pendingRegion below is unrelated — it holds the overlay marquee context.)
  */
 
-const MAX_DIM = 16384;            // canvas / screenshot dimension ceiling (device px)
+// Stitched-picture height ceiling (px). Chrome refuses a canvas side over 65535 and libjpeg one over
+// 65500; the rest is room for the editor's background frame. (16384 is only the GPU texture size:
+// taller canvases work, drawn by the CPU.)
+const MAX_DIM = 64000;
 const MAX_AREA = 64 * 1024 * 1024; // stitched-canvas area budget (device px) — keeps memory sane
 const SETTLE_MS = 250;            // let the page settle after a scroll
 const CAPTURE_GAP_MS = 550;       // stay under captureVisibleTab's rate limit
@@ -256,11 +259,28 @@ function pageRestore(scrollY, winY) {
 // (not "round(top) + round(height)"), so consecutive tiles butt exactly at fractional DPRs
 // (1.25, 1.5, 2.625) instead of leaving a transparent 1px seam; the source height is clamped to
 // what the captured tile actually has below the scroller's top. Pure — unit-tested.
+// `dpr`, `srcY` and `bmpH` are in the stitched picture's px, which planFullPage may have scaled down.
 function tileSlice(ay, vh, fullH, dpr, srcY, bmpH) {
   const dy = Math.round(ay * dpr);
   const end = Math.round(Math.min(ay + vh, fullH) * dpr);
   const h = Math.max(0, Math.min(end - dy, bmpH - srcY));
   return { dy, h };
+}
+
+// How big the stitched picture gets. Capped by BOTH the max height and a total-area budget, so a
+// tall page doesn't allocate a canvas that fails to create/encode. A page that doesn't fit at the
+// screen's full sharpness (Retina / zoomed in) is saved at 1 px per CSS px instead: the whole page at
+// normal sharpness beats a sharp top half. 1:1 and nothing in between, because tiles then still start
+// on whole pixels, so the joins stay exact. Only what doesn't fit even so is cut off. Pure — unit-tested.
+function planFullPage(vw, sh, dpr) {
+  const at = (scale) => {
+    const width = Math.max(1, Math.round(vw * scale));
+    const maxH = Math.min(MAX_DIM, Math.floor(MAX_AREA / width));
+    const fullH = Math.min(sh, Math.floor(maxH / scale));
+    return { scale, width, fullH, height: Math.max(1, Math.round(fullH * scale)), truncated: sh > fullH, reduced: scale < dpr };
+  };
+  const full = at(dpr);
+  return full.truncated && dpr > 1 ? at(1) : full;
 }
 
 async function captureFullPage(tab) {
@@ -280,14 +300,12 @@ async function captureFullPage(tab) {
     await exec(pageScrollTo, [0]);
     await sleep(SETTLE_MS);
 
-    // Cap the stitched canvas by BOTH the max dimension and a total-area budget, so a tall
-    // Retina page doesn't allocate a multi-hundred-MB canvas that fails to create/encode.
-    const widthDev = Math.max(1, Math.round(m.vw * dpr));
-    const maxHeightDev = Math.min(MAX_DIM, Math.floor(MAX_AREA / widthDev));
-    let fullH = Math.min(m.sh, Math.floor(maxHeightDev / dpr));
-    let truncated = m.sh > fullH;
-    const canvas = new OffscreenCanvas(widthDev, Math.max(1, Math.round(fullH * dpr)));
+    const plan = planFullPage(m.vw, m.sh, dpr);
+    const { fullH, reduced } = plan, k = plan.scale / dpr;   // k: picture px per captured px
+    let truncated = plan.truncated;
+    const canvas = new OffscreenCanvas(plan.width, plan.height);
     const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";                      // only matters when k < 1
     const srcX = Math.round(m.rx * dpr), srcY = Math.round(m.ry * dpr);
 
     let y = 0, first = true, prevAy = -1, bottomDev = 0;
@@ -307,22 +325,23 @@ async function captureFullPage(tab) {
       const cur = await chrome.tabs.get(tabId).catch(() => null);
       if (!cur || !cur.active || cur.windowId !== tab.windowId) throw new Error("Full-page capture stopped because the tab was switched or closed. Keep the tab in front while it scrolls.");
       const bmp = await bitmapFromDataUrl(await captureVisibleRetry(tab.windowId));
-      const { dy, h: sliceDev } = tileSlice(ay, m.vh, fullH, dpr, srcY, bmp.height);
+      const { dy, h } = tileSlice(ay, m.vh, fullH, plan.scale, Math.round(srcY * k), Math.round(bmp.height * k));
       // Crop each tile to the scroller's on-screen region (full viewport when scrolling the window).
-      if (sliceDev > 0) ctx.drawImage(bmp, srcX, srcY, widthDev, sliceDev, 0, dy, widthDev, sliceDev);
+      // The source is clamped to the tile: reading past its edge would leave a see-through join.
+      if (h > 0) ctx.drawImage(bmp, srcX, srcY, Math.min(plan.width / k, bmp.width - srcX), Math.min(h / k, bmp.height - srcY), 0, dy, plan.width, h);
       bmp.close();
-      bottomDev = Math.max(bottomDev, dy + sliceDev);
+      bottomDev = Math.max(bottomDev, dy + h);
       if (ay + m.vh >= fullH - 1) break;
       y += step;
     }
     // If we couldn't reach the bottom, trim the unused (blank) tail rather than padding with white.
     let out = canvas;
     if (bottomDev > 0 && bottomDev < canvas.height) {
-      out = new OffscreenCanvas(widthDev, bottomDev);
+      out = new OffscreenCanvas(plan.width, bottomDev);
       out.getContext("2d").drawImage(canvas, 0, 0);
     }
     const blob = await out.convertToBlob({ type: "image/png" });
-    return { blob, mime: "image/png", width: out.width, height: out.height, truncated };
+    return { blob, mime: "image/png", width: out.width, height: out.height, truncated, reduced };
   } finally {
     await exec(pageRestore, [m.scrollY, m.winY]).catch(() => {});
   }
@@ -335,7 +354,7 @@ function openEditor(params) {
 }
 async function stashAndOpen(snip, source, mode) {
   const id = uid();
-  await idbPut(id, { blob: snip.blob, mime: snip.mime, width: snip.width, height: snip.height, truncated: !!snip.truncated, source, mode, ts: Date.now() });
+  await idbPut(id, { blob: snip.blob, mime: snip.mime, width: snip.width, height: snip.height, truncated: !!snip.truncated, reduced: !!snip.reduced, source, mode, ts: Date.now() });
   await idbPrune();
   await openEditor({ job: id });
 }

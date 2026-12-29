@@ -77,6 +77,9 @@ body { display: flex; flex-direction: column; min-height: 100vh; }
 .width-group { gap: 8px; }
 .mini-label { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; }
 #width { width: 90px; accent-color: var(--blue); }
+#step-num { width: 52px; height: 28px; padding: 0 4px 0 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); font: inherit; font-weight: 600; }
+#step-num:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
+#step-num:disabled { opacity: .4; cursor: not-allowed; }
 
 .segmented { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; }
 .segmented label { position: relative; cursor: pointer; }

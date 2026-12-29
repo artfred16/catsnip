@@ -9,7 +9,7 @@ function loadEditor({ chrome = chromeStub(), extra = {} } = {}) {
   const FakeURL = { createObjectURL: () => `blob:${++urls.created}`, revokeObjectURL: (u) => urls.revoked.push(u) };
   const ed = load("editor.js", {
     chrome,
-    extra: { addEventListener() {}, removeEventListener() {}, createImageBitmap: async () => anything("bmp"), URL: FakeURL, ...extra },
+    extra: { addEventListener() {}, removeEventListener() {}, scrollBy() {}, createImageBitmap: async () => anything("bmp"), URL: FakeURL, ...extra },
   });
   // Pointer → content-space mapping depends on layout; tests pass content coords directly.
   ed.get("canvasPoint = (e) => ({ x: e.x, y: e.y })");
@@ -206,4 +206,137 @@ test("step markers are hotkeyed to N", () => {
   newSnip(ed);
   ed.get("onKey")({ key: "n", target: {}, preventDefault() {} });
   assert.equal(ed.get("state").tool, "step");
+});
+
+/* ---------- setting a step number by hand (feature) ---------- */
+function dropSteps(ed, n) {
+  ed.get("selectTool")("step");
+  for (let i = 0; i < n; i++) ed.get("onPointerDown")({ button: 0, x: 50 * (i + 1), y: 30, pointerId: 1, preventDefault() {} });
+  ed.get("selectTool")("select");
+  return plain(ed.get("active()").annotations.filter((o) => o.type === "step").map((o) => o.id));
+}
+const numbersOf = (ed, ids) => { const m = ed.get("stepNumbers")(ed.get("active()").annotations); return ids.map((id) => m.get(id)); };
+// Give the script one real (stateful) element for #step-num; the stub hands out a new one per query.
+function stepField(ed) {
+  const el = { value: "", disabled: false, focused: 0, focus() { this.focused++; }, blur() {}, select() {}, addEventListener() {} };
+  const doc = ed.ctx.document, old = doc.querySelector;
+  doc.querySelector = (s) => (s === "#step-num" ? el : old(s));
+  return el;
+}
+test("moveStep: the others shift, with no gaps or duplicates, and out-of-range numbers are clamped", () => {
+  const ed = loadEditor();
+  const snip = newSnip(ed), ids = dropSteps(ed, 4), move = ed.get("moveStep");
+  assert.deepEqual(numbersOf(ed, ids), [1, 2, 3, 4]);
+  assert.equal(move(snip.annotations, ids[3], 2), true);
+  assert.deepEqual(numbersOf(ed, ids), [1, 3, 4, 2]);
+  move(snip.annotations, ids[0], 99);
+  assert.deepEqual(numbersOf(ed, ids), [4, 2, 3, 1]);
+  move(snip.annotations, ids[0], -5);
+  assert.deepEqual(numbersOf(ed, ids), [1, 3, 4, 2]);
+  assert.equal(move(snip.annotations, ids[0], 1), false, "already number 1");
+});
+test("moveStep keeps the paint order: a marker covered by a shape stays covered", () => {
+  const ed = loadEditor();
+  const snip = newSnip(ed), ids = dropSteps(ed, 2);
+  snip.annotations.splice(1, 0, { id: "r", type: "blur", x: 0, y: 0, w: 90, h: 90 });
+  ed.get("moveStep")(snip.annotations, ids[0], 2);
+  assert.deepEqual(plain(snip.annotations.map((o) => o.id)), [ids[0], "r", ids[1]]);
+  assert.deepEqual(numbersOf(ed, ids), [2, 1]);
+});
+test("step number: one undo step per change; delete and new markers stay consistent", () => {
+  const ed = loadEditor();
+  const snip = newSnip(ed), ids = dropSteps(ed, 3), field = stepField(ed);
+  const at = snip.histIndex;
+  ed.get("state").selectedId = ids[2];
+  field.value = "1"; ed.get("commitStepNumber")();
+  assert.deepEqual(numbersOf(ed, ids), [2, 3, 1]);
+  assert.equal(snip.histIndex, at + 1);
+  assert.equal(field.value, 1);
+  ed.get("commitStepNumber")();                   // the blur after Enter changes nothing
+  assert.equal(snip.histIndex, at + 1);
+  field.value = "abc"; ed.get("commitStepNumber")();
+  assert.equal(field.value, 1, "not a number → the old one comes back");
+  ed.get("undo")();
+  assert.deepEqual(numbersOf(ed, ids), [1, 2, 3]);
+  assert.equal(field.disabled, true);
+  ed.get("redo")();
+  assert.deepEqual(numbersOf(ed, ids), [2, 3, 1]);
+  ed.get("state").selectedId = ids[2]; ed.get("deleteSelected")();
+  assert.deepEqual(numbersOf(ed, ids), [1, 2, undefined]);
+  ed.get("undo")();
+  assert.deepEqual(numbersOf(ed, ids), [2, 3, 1]);
+  const all = dropSteps(ed, 1);                   // a new marker always gets the last number
+  assert.deepEqual(numbersOf(ed, all), [2, 3, 1, 4]);
+});
+test("step number by keyboard: ] and [ walk the markers in number order, a digit starts the field", () => {
+  const ed = loadEditor();
+  const snip = newSnip(ed), ids = dropSteps(ed, 3), field = stepField(ed);
+  ed.get("moveStep")(snip.annotations, ids[2], 1);
+  const key = (k) => ed.get("onKey")({ key: k, target: {}, preventDefault() {} });
+  const picked = () => ids.indexOf(ed.get("state").selectedId);
+  key("5"); assert.equal(field.focused, 0, "no marker selected → digits do nothing");
+  key("]"); assert.equal(picked(), 2);
+  key("]"); assert.equal(picked(), 0);
+  key("["); key("["); assert.equal(picked(), 1, "wraps around");
+  key("2"); assert.equal(field.focused, 1); assert.equal(field.value, "2");
+});
+test("a typed but unconfirmed number goes to the marker it was typed for, not the one clicked next", () => {
+  const ed = loadEditor();
+  newSnip(ed);
+  const ids = dropSteps(ed, 3), field = stepField(ed);
+  ed.get("state").selectedId = ids[2];
+  field.value = "1"; ed.ctx.document.activeElement = field;
+  ed.get("onPointerDown")({ button: 0, x: 50, y: 30, pointerId: 1, preventDefault() {} });   // click marker 1
+  assert.equal(ed.get("state").selectedId, ids[0]);
+  assert.deepEqual(numbersOf(ed, ids), [2, 3, 1]);
+});
+
+/* ---------- very tall snips ---------- */
+test("frameMetrics: the frame's padding shrinks so a very tall picture stays inside the pixel budget", () => {
+  const ed = loadEditor();
+  const f = (w, h) => ed.get("frameMetrics")({ base: { width: w, height: h } });
+  assert.equal(f(1200, 800).pad, 96);             // ordinary sizes are unchanged
+  assert.equal(f(2880, 16384).pad, 1311);
+  for (const [w, h] of [[1280, 52428], [2560, 26214], [1048, 64000], [5000, 13421]]) {
+    const m = f(w, h);
+    assert.ok(m.outW * m.outH <= ed.get("MAX_OUT_AREA"), `${w}x${h}`);
+    assert.ok(m.pad > 100 && Math.max(m.outW, m.outH) <= 65500, `${w}x${h}`);
+  }
+});
+test("a very tall snip is drawn smaller on screen, but pointer positions stay in picture px", () => {
+  const ed = load("editor.js", { extra: { addEventListener() {}, innerHeight: 800 } });
+  newSnip(ed, 1280, 52000);
+  const view = ed.get("view"), fm = ed.get("frameMetrics(active())");
+  assert.ok(view.width * view.height <= ed.get("MAX_VIEW_AREA") * 1.001);
+  view.getBoundingClientRect = () => ({ left: 0, top: 0, width: fm.outW / 2, height: fm.outH / 2 });
+  assert.equal(ed.get("scaleFactor()"), 2);
+  assert.deepEqual(plain(ed.get("canvasPoint")({ clientX: (100 + fm.pad) / 2, clientY: (50000 + fm.pad) / 2 })), { x: 100, y: 50000 });
+});
+test("addSnip says when a long page was saved less sharp or cut off", () => {
+  const ed = loadEditor(), said = [];
+  ed.ctx.said = said; ed.get("toast = (m) => said.push(m)");
+  const base = { width: 100, height: 100 };
+  ed.get("addSnip")({ base, reduced: true });
+  ed.get("addSnip")({ base, reduced: true, truncated: true });
+  ed.get("addSnip")({ base });
+  assert.equal(said.length, 2);
+  assert.match(said[0], /less sharp/);
+  assert.match(said[1], /cut off/);
+});
+test("quietRow cuts between text lines, not through one", () => {
+  const ed = loadEditor();
+  const w = 20, h = 60, data = new Uint8ClampedArray(w * h * 4).fill(255);
+  for (let y = 0; y < h; y++) if (y < 20 || y >= 40) for (let x = 0; x < w; x += 2) data.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
+  assert.equal(ed.get("quietRow")(data, w, h), 30);
+});
+test("OCR reads a snip over Tesseract's 32767 px limit in bands and puts the lines back in place", async () => {
+  const heights = [];
+  const worker = { terminate: async () => {}, recognize: async (img) => { heights.push(img.height); return { data: { text: `band ${heights.length}\n`, lines: [{ text: "x", bbox: { x0: 0, y0: 5, x1: 9, y1: 15 } }] } }; } };
+  const ed = loadEditor({ extra: { Tesseract: { createWorker: async () => worker } } });
+  ed.get("quietRow = () => 300");
+  const out = await ed.get("ocrRecognize")({ width: 100, height: 40000, getContext: () => ({ getImageData: () => ({ data: [] }) }) });
+  assert.ok(heights.every((v) => v <= 16384));
+  assert.equal(heights.reduce((a, b) => a + b), 40000);
+  assert.equal(out.text, "band 1\nband 2\nband 3");
+  assert.deepEqual(plain(out.lines.map((l) => l.y0)), [5, heights[0] + 5, heights[0] + heights[1] + 5]);
 });

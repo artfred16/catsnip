@@ -65,8 +65,9 @@ A snip is captured one of four ways; the result always lands in the **editor tab
 2. **Visible** — `captureVisibleTab` of the current viewport; no overlay (crop in the editor).
 3. **Full page** — `captureFullPage` detects the dominant scroller (the **window or an inner
    container** — `pageMetrics` tags it; SPAs often scroll a div, not the window), scrolls it,
-   and stitches tiles cropped to the scroller's on-screen rect into one tall image. Capped by
-   `MAX_DIM` (16384) **and** `MAX_AREA` (memory budget); stays under `captureVisibleTab`'s rate
+   and stitches tiles cropped to the scroller's on-screen rect into one tall image. `planFullPage`
+   caps it by `MAX_DIM` (64000) **and** `MAX_AREA` (memory budget, 64M px); a page that doesn't fit
+   at the screen's sharpness is saved at 1 px per CSS px (`reduced`) before anything is cut; stays under `captureVisibleTab`'s rate
    limit (`CAPTURE_GAP_MS`); stops if scrolling stalls and trims the blank tail; restores scroll.
    `position:fixed`/`sticky` bars (headers/footers/CTAs) are tagged (`pageMarkFixed`) and shown
    on the **first tile only** (`pageSetFixedHidden`), so they don't repeat down every cut.
@@ -103,10 +104,12 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   leaks into exports/OCR. `pushHistory` records one undo step per discrete edit; selection is
   cleared on undo/redo/`setActive`/`applyCrop`/tool-switch.
 - **Blur/redact** samples `snip.base` (the original pixels), so it genuinely obscures content.
-- **Numbered steps** (`step` tool, key N): each click drops `{type:"step", x, y, r, color}` (center +
+- **Numbered steps** (`step` tool, key N): each click drops `{type:"step", x, y, r, color, seq}` (center +
   radius; `r = stepRadius(width)`) and the tool stays active. The **number is not stored** — it's
-  the op's position among step ops (`stepNumbers`, computed in `drawContent`), so deleting one
-  renumbers the rest and undo/redo can't create duplicates. Digits use `contrastText(color)`.
+  the op's rank by `seq` among step ops (`stepNumbers`, computed in `drawContent`), so deleting one
+  renumbers the rest and undo/redo can't create duplicates. The toolbar's Step field (or a digit key
+  with a marker selected; `[`/`]` pick markers) calls `moveStep`: the marker takes that place and the
+  ones in between shift. Array order stays the paint order. Digits use `contrastText(color)`.
 - **OCR results are tied to a history snapshot** (`ocrStillValid`): if the snip was edited while
   OCR ran, the result is dropped rather than cached (it could resurrect text that was just blurred).
 - **Crop** bakes the current annotations into a new, smaller `base` and clears the op list;
@@ -124,6 +127,11 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   by `fm.pad`+`ds`, width-fit via `scaleX`) inside `.canvas-shell`; the user drag-selects and
   copies natively (in this mode `onKey` leaves ⌘C/⌘A native). It's a DOM overlay — never in
   `compose`/`flatten`, so exports are unaffected. `runOCR` (side panel) shares `ocrRecognize`.
+- **Very tall snips:** `#view` may hold fewer pixels than the picture (`MAX_VIEW_AREA`), so never use
+  `view.width` as the picture's width — use `frameMetrics(snip).outW`. Mid-drag, `render` repaints only
+  the visible part. `frameMetrics` shrinks the padding to stay inside `MAX_OUT_AREA`. Canvas shadows
+  ignore the context's scale: set them with `setShadow`. OCR reads tall pictures in bands (`ocrBands`)
+  because Tesseract refuses a side over 32767 px.
 - **Export** = `compose(snip)` → PNG/JPEG/clipboard/ZIP.
 
 ## Invariants — do not break
@@ -143,7 +151,9 @@ silently makes that policy false.
    `chrome.storage.local` holds only `snipSettings`.
 5. **Permissions are minimal.** Each entry in `manifest.json` is justified in the Web Store
    listing. Adding one means new review + a privacy-policy update — don't add one casually.
-6. **16384px capture cap** (`MAX_DIM`). Taller full-page captures are truncated and flagged.
+6. **Full-page capture cap**: 64M px in all (`MAX_AREA`) and 64000 px tall (`MAX_DIM`), e.g. 52428 px
+   at 1280 px wide. Chrome's own limits are 65535 px a side and 268M px. Longer pages are truncated
+   and flagged; so are pages saved less sharp to fit.
 
 If a change would touch any of these, call it out explicitly rather than landing it silently.
 

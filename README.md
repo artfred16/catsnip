@@ -21,12 +21,12 @@ A Chrome extension that captures a region, the visible tab, a full scrolling pag
 - **Four capture modes**
   - **Region** — drag a marquee anywhere on the page (also on a keyboard shortcut).
   - **Visible area** — the current viewport in one shot.
-  - **Full page** — scroll & stitch the entire page (capped at 16384px).
+  - **Full page** — scroll & stitch the entire page (up to about 52,000px tall in a 1280px-wide window).
   - **Screen or window** — any display or app window via the OS picker — *outside the
     browser*.
 - **Annotate** — arrow, rectangle, ellipse, freehand pen, highlighter, text, and
-  **blur / redact**, plus **numbered step markers** (1, 2, 3… — click to drop, they renumber
-  themselves when you delete one). Pick a color and size; **undo/redo** everything.
+  **blur / redact**, plus **numbered step markers** (1, 2, 3… — click to drop; select one and type a number to
+  reorder; they renumber themselves when you change or delete one). Pick a color and size; **undo/redo** everything.
 - **Editable elements** — with the **Select** tool, click any annotation to **move** it, drag
   its **handles to resize**, change its color/size, or **Delete** to remove it. Drawn shapes are
   auto-selected so you can adjust them right away.
@@ -101,7 +101,9 @@ Only needed to run the source. To just use Catsnip, [add it from the Chrome Web 
 - **Browser/system pages** (`chrome://`, the Web Store, other extensions) can't be region /
   visible / full-page captured — the popup disables those. **Screen or window** still works.
 - **Full-page** capture scrolls the live tab and is paced to stay under Chrome's
-  capture rate limit; very tall pages are capped at 16384px and flagged "truncated".
+  capture rate limit (about a second per screen). One picture holds up to 64 million pixels: about
+  52,000px tall in a 1280px-wide window, 35,000px at 1920px. On a Retina screen very long pages are
+  saved at normal instead of double sharpness so they fit. Anything longer is cut off, with a note.
 - **OCR** is English by default (the vendored `tessdata_fast` model) and runs on-device — the
   first run loads the ~11MB engine from local files, no network.
 - It captures what's on screen at capture time, not unsaved in-page state of other tabs.

@@ -66,6 +66,11 @@
       </div>
 
       <div class="tool-group">
+        <label for="step-num" class="mini-label">Step</label>
+        <input id="step-num" type="number" min="1" step="1" title="Number of the selected step ([ and ] pick the previous / next step)" disabled />
+      </div>
+
+      <div class="tool-group">
         <button id="undo" class="tool wide" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3"/></svg></button>
         <button id="redo" class="tool wide" title="Redo (⌘⇧Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H9a5 5 0 0 0 0 10h3"/></svg></button>
         <button id="del-sel" class="tool wide" title="Delete selected (Del)" disabled><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13M10 11v6M14 11v6"/></svg></button>

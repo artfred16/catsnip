@@ -124,3 +124,51 @@ test("full-page capture aborts if the user switches tabs mid-stitch (regression)
   assert.equal(errors.length, 1);
   assert.match(errors[0], /tab was switched/);
 });
+
+/* ---------- pages taller than 16384 px ---------- */
+test("planFullPage: a page over 16384 px is captured whole at full sharpness when it fits", () => {
+  const { get } = loadBg();
+  const plan = get("planFullPage");
+  assert.deepEqual({ ...plan(1280, 20000, 1) }, { scale: 1, width: 1280, fullH: 20000, height: 20000, truncated: false, reduced: false });
+  assert.deepEqual({ ...plan(1280, 12000, 2) }, { scale: 2, width: 2560, fullH: 12000, height: 24000, truncated: false, reduced: false });
+});
+test("planFullPage: a Retina page that doesn't fit drops to 1 px per CSS px before anything is cut", () => {
+  const { get } = loadBg();
+  const plan = get("planFullPage");
+  assert.deepEqual({ ...plan(1280, 40000, 2) }, { scale: 1, width: 1280, fullH: 40000, height: 40000, truncated: false, reduced: true });
+  const huge = plan(1280, 90000, 2);
+  assert.equal(huge.truncated, true);
+  assert.equal(huge.height, 52428);               // 64M px / 1280
+  assert.equal(plan(1280, 90000, 0.5).reduced, false, "a zoomed-out page is never scaled up");
+});
+test("planFullPage: every plan stays inside the canvas limits, with room for the frame", () => {
+  const { get } = loadBg();
+  for (const vw of [300, 800, 1048, 1280, 1920, 3840]) for (const dpr of [0.5, 1, 1.25, 1.5, 2, 3]) for (const sh of [500, 17000, 60000, 500000]) {
+    const p = get("planFullPage")(vw, sh, dpr);
+    assert.ok(p.width * p.height <= get("MAX_AREA") + p.width, `area ${vw} ${dpr} ${sh}`);
+    assert.ok(p.height + p.width <= 65500, `height ${vw} ${dpr} ${sh}`);   // the frame adds at most the width
+  }
+});
+test("full-page capture: scaled-down tiles cover every row once and never read outside the tile", async () => {
+  for (const dpr of [1.25, 1.5, 2, 3]) {
+    const vh = 813, sh = 60000, bmpW = Math.round(1000 * dpr), bmpH = Math.round(vh * dpr);
+    const draws = [];
+    const { get } = loadBg({
+      tabs: { get: async () => ({ active: true, windowId: 1 }), captureVisibleTab: (_w, _o, cb) => cb("data:image/png;base64,AAAA") },
+      scripting: { executeScript: async ({ func, args }) => [{ result: func.name === "pageMetrics" ? { useEl: false, dpr, vw: 1000, vh, sh, rx: 0, ry: 0, scrollY: 0, winY: 0 } : func.name === "pageScrollTo" ? Math.min(args[0], sh - vh) : null }] },
+    }, {
+      atob, setTimeout: (f) => setImmediate(f),
+      createImageBitmap: async () => ({ width: bmpW, height: bmpH, close() {} }),
+      OffscreenCanvas: function (w, h) { this.width = w; this.height = h; this.getContext = () => ({ drawImage: (...a) => draws.push(a.slice(1)) }); this.convertToBlob = async () => ({}); },
+    });
+    const out = await get("captureFullPage")({ id: 5, windowId: 1 });
+    assert.deepEqual([out.width, out.height, out.reduced, out.truncated], [1000, 60000, true, false]);
+    let next = 0;
+    for (const [sx, sy, sw, shh, , dy, , dh] of draws) {
+      assert.ok(dy <= next, `gap before row ${dy} at dpr ${dpr}`);
+      assert.ok(sx + sw <= bmpW && sy + shh <= bmpH, "read past the tile");
+      next = dy + dh;
+    }
+    assert.equal(next, 60000);
+  }
+});
