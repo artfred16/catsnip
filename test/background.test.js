@@ -172,3 +172,207 @@ test("full-page capture: scaled-down tiles cover every row once and never read o
     assert.equal(next, 60000);
   }
 });
+
+/* ---------- full page: progress, cancel, growing pages ---------- */
+// A fake page behind chrome.scripting: `heightAt(y, log)` is its height once scrolled to y. Records what was
+// asked of it, in order, and what ended up in the picture.
+function fakePage({ vh = 600, sh = 3000, dpr = 1, vw = 1000, heightAt = () => sh, onCapture = () => {} } = {}) {
+  const log = [], draws = [], created = [];
+  let y = 0, h = sh;
+  const tab = { id: 5, windowId: 1, active: true, url: "https://example.com/", title: "Ex" };
+  const bg = loadBg({
+    tabs: {
+      query: async () => [tab], get: async () => tab, create: (p, cb) => { created.push(p.url); cb({ id: 2 }); },
+      captureVisibleTab: (_w, _o, cb) => { log.push("capture"); onCapture(bg, log); cb("data:image/png;base64,AAAA"); },
+    },
+    scripting: { executeScript: async ({ func, args }) => {
+      log.push(func.name);
+      if (func.name === "pageMetrics") return [{ result: { useEl: false, dpr, vw, vh, sh, rx: 0, ry: 0, scrollY: 40, winX: 7, winY: 40 } }];
+      if (func.name === "pageScrollTo") { y = Math.max(0, Math.min(args[0], h - vh)); h = heightAt(y, log); return [{ result: y }]; }
+      if (func.name === "pageHeight") return [{ result: h }];
+      if (func.name === "pageRestore") log.push(args.join());
+      return [{ result: null }];
+    } },
+  }, {
+    atob, setTimeout: (f) => setImmediate(f),
+    createImageBitmap: async () => ({ width: vw * dpr, height: vh * dpr, close() {} }),
+    OffscreenCanvas: function (w, ch) { this.width = w; this.height = ch; this.getContext = () => ({ drawImage: (...a) => draws.push(a.slice(1)) }); this.convertToBlob = async () => ({}); },
+  });
+  const cancel = () => { let r; bg.listeners.message({ type: "snip-fullpage-cancel" }, { tab: { id: 5 } }, (x) => { r = x; }); return r; };
+  return { bg, log, draws, created, tab, cancel, run: () => bg.get("captureFullPage")(tab) };
+}
+const rowsCovered = (draws) => { let next = 0; for (const d of draws) { assert.ok(d[5] <= next, `gap before row ${d[5]}`); next = d[5] + d[7]; } return next; };
+
+test("full page: the progress pill is hidden before every shot", async () => {
+  const p = fakePage();
+  await p.run();
+  assert.equal(p.log.filter((x) => x === "capture").length, 5);
+  let shown = false;
+  for (const x of p.log) {
+    if (x === "pageProgress") shown = true;
+    if (x === "pageProgressHide") shown = false;
+    if (x === "capture") assert.equal(shown, false, "captured with the pill on screen");
+  }
+});
+test("full page: cancelling stops the capture, opens nothing and restores the page", async () => {
+  let shots = 0;
+  const p = fakePage({ onCapture: () => { if (++shots === 2) assert.equal(p.cancel().ok, true); } });
+  await p.bg.get("startSnip")("fullpage");
+  assert.equal(shots, 2);
+  assert.deepEqual(p.created, []);
+  assert.deepEqual(p.log.slice(-2), ["pageRestore", "40,40,7"]);
+  assert.equal(p.bg.get("fullPageRuns").size, 0);
+  assert.equal(p.cancel().ok, false, "nothing left to cancel");
+});
+test("full page: a failed shot still restores the page", async () => {
+  const p = fakePage({ onCapture: () => { throw new Error("boom"); } });
+  await assert.rejects(p.run(), /boom/);
+  assert.equal(p.log.at(-2), "pageRestore");
+  assert.equal(p.bg.get("fullPageRuns").size, 0);
+});
+test("full page: no other snip starts in a tab that is being captured", async () => {
+  let once = false;
+  const p = fakePage({ onCapture: () => { if (!once) { once = true; for (const m of ["fullpage", "visible", "region"]) p.bg.get("startSnip")(m); } } });
+  await p.run();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(p.log.filter((x) => x === "pageMetrics").length, 1);
+  assert.equal(p.log.filter((x) => x === "capture").length, 5);
+  assert.deepEqual(p.created, []);
+});
+test("full page: the part a page adds while it is read is captured too (regression)", async () => {
+  let h = 3000;
+  const p = fakePage({ heightAt: (y) => { if (h < 6000 && y + 600 >= h) h += 1000; return h; } });
+  const out = await p.run();
+  assert.deepEqual([out.height, out.truncated, out.grew], [6000, false, false]);
+  assert.equal(rowsCovered(p.draws), 6000);
+});
+test("full page: a page that grows after it was measured says so", async () => {
+  const p = fakePage({ heightAt: (_y, log) => (log.includes("capture") ? 4000 : 3000) });
+  const out = await p.run();
+  assert.deepEqual([out.height, out.truncated, out.grew], [3000, false, true]);
+  assert.equal(rowsCovered(p.draws), 3000);
+});
+test("full page: an endless page stops at the cap, still sharp on a Retina screen", async () => {
+  for (const [dpr, height] of [[1, 64000], [2, 33554]]) {
+    let h = 3000;
+    const p = fakePage({ dpr, heightAt: (y) => { if (y + 1200 >= h) h += 2000; return h; } });
+    const out = await p.run();
+    assert.deepEqual([out.height, out.truncated, out.reduced], [height, true, false], `dpr ${dpr}`);
+    assert.equal(rowsCovered(p.draws), height);
+  }
+});
+test("full page: hiding and restoring a pinned bar keeps the site's own inline visibility (regression)", () => {
+  const mk = (value, priority = "") => {
+    const attrs = {}; let v = value, pr = priority;
+    return {
+      attrs, get now() { return [v, pr]; }, shadowRoot: null,
+      hasAttribute: (k) => k in attrs, getAttribute: (k) => attrs[k], setAttribute: (k, x) => { attrs[k] = x; }, removeAttribute: (k) => { delete attrs[k]; },
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, width: 800, height: 40 }),
+      style: { getPropertyValue: () => v, getPropertyPriority: () => pr, setProperty: (_k, x, q) => { v = x; pr = q || ""; }, removeProperty: () => { v = ""; pr = ""; } },
+    };
+  };
+  const bars = [mk(""), mk("hidden"), mk("visible", "important")];
+  const root = { querySelectorAll: (s) => (s === "*" ? bars : bars.filter((b) => "data-snip-fixed" in b.attrs)) };
+  const { get } = loadBg({}, {
+    document: { ...root, body: root, querySelector: () => null, getElementById: () => null },
+    innerHeight: 600, innerWidth: 1000, scrollY: 0, scrollTo() {}, getComputedStyle: () => ({ position: "fixed" }),
+  });
+  get("pageHideFixedNow")();
+  get("pageHideFixedNow")();   // once per tile: the second pass must not record our own "hidden"
+  for (const b of bars) assert.deepEqual(b.now, ["hidden", "important"]);
+  get("pageRestore")(0, 0, 0);
+  assert.deepEqual(bars.map((b) => b.now), [["", ""], ["hidden", ""], ["visible", "important"]]);
+});
+
+/* ---------- full page: Stop & keep ---------- */
+const stopRun = (p) => { let r; p.bg.listeners.message({ type: "snip-fullpage-stop" }, { tab: { id: 5 } }, (x) => { r = x; }); return r; };
+test("full page: Stop & keep ends the picture at the last captured row", async () => {
+  let shots = 0;
+  const p = fakePage({ sh: 6000, onCapture: () => { if (++shots === 3) assert.equal(stopRun(p).ok, true); } });
+  const out = await p.run();
+  assert.equal(shots, 3);
+  assert.deepEqual([out.height, out.stopped, out.truncated, out.grew], [1800, true, false, false]);
+  assert.ok(p.log.includes("pageRestore"));
+});
+test("full page: Stop & keep during the last shot is a whole page, not an early stop", async () => {
+  let shots = 0;
+  const p = fakePage({ onCapture: () => { if (++shots === 5) stopRun(p); } });
+  const out = await p.run();
+  assert.deepEqual([out.height, out.stopped], [3000, false]);
+});
+test("full page: Stop & keep while the page is being read captures the part read so far", async () => {
+  let h = 3000, pressed = false;
+  const p = fakePage({ heightAt: (y) => { if (y + 1200 >= h) h += 2000; if (y >= 4200 && !pressed) { pressed = true; stopRun(p); } return h; } });
+  const out = await p.run();
+  assert.deepEqual([out.height, out.stopped, out.truncated], [4800, true, false]);
+  assert.equal(rowsCovered(p.draws.slice(0, 8)), 4800);
+});
+test("full page: Stop & keep in the first tile still takes that tile", async () => {
+  const p = fakePage();
+  const execute = p.bg.chrome.scripting.executeScript;
+  p.bg.chrome.scripting.executeScript = async (o) => { if (o.func.name === "pageProgressHide") stopRun(p); return execute(o); };
+  const out = await p.run();
+  assert.deepEqual([out.height, out.stopped], [600, true]);
+});
+test("full page: smooth scrolling is switched off on the page and on an inner scroller (regression)", () => {
+  let css = "";
+  const { get } = loadBg({}, { document: { createElement: () => ({ set textContent(v) { css = v; } }), head: { appendChild() {} } } });
+  get("pagePrep")();
+  const rule = css.split("}").find((r) => r.includes("scroll-behavior:auto!important"));
+  assert.deepEqual(rule.split("{")[0].split(",").sort(), ["[data-snip-scroller]", "html"]);
+});
+
+/* ---------- Try again on a blank snip ---------- */
+function loadRetry({ tabs = {}, inject = async () => [{ result: null }] } = {}) {
+  const front = [], told = [], opened = [];
+  const bg = loadBg({
+    tabs: {
+      update: async (id) => { front.push(id); return { id, windowId: 1, url: "https://example.com/", title: "Ex" }; },
+      sendMessage: async (id, m) => { told.push([id, { ...m }]); return { ok: true }; },
+      captureVisibleTab: (_w, _o, cb) => cb("data:image/png;base64,AAAA"),
+      create: (p, cb) => { opened.push(p.url); cb({ id: 2 }); }, query: async () => [], ...tabs,
+    },
+    windows: { update: async () => {} },
+    scripting: { executeScript: inject, insertCSS: async () => {} },
+  }, { createImageBitmap: async () => anything("bmp"), atob });
+  const stored = []; bg.ctx.__put = async (_k, v) => { stored.push(v); };
+  bg.get("idbPut = __put"); bg.get("idbPrune = async () => {}");
+  const send = (m, tab) => new Promise((r) => bg.listeners.message(m, { tab: { id: tab } }, r));
+  const settle = () => new Promise((r) => setTimeout(r, 330));
+  return { ...bg, front, told, opened, stored, send, settle };
+}
+const RETRY = { type: "snip-retry", mode: "visible", tabId: 5, snipId: "s_1" };
+test("Try again: captures the page it came from and hands the result to the editor that asked", async () => {
+  const t = loadRetry();
+  await t.send(RETRY, 8); await t.settle();
+  assert.deepEqual(t.front, [5, 8]);
+  assert.equal(t.stored[0].tabId, 5);
+  assert.equal(t.told[0][0], 8);
+  assert.equal(t.told[0][1].snipId, "s_1");
+  assert.ok(t.told[0][1].job);
+  assert.equal(t.opened.length, 0);
+});
+test("Try again: a closed page or a lost permission is explained in the editor that asked", async () => {
+  const closed = loadRetry({ tabs: { update: async (id) => { if (id === 5) throw new Error("No tab with id: 5."); return { id, windowId: 1 }; } } });
+  await closed.send(RETRY, 8); await closed.settle();
+  assert.match(closed.told[0][1].error, /closed/);
+  const chrome = loadRetry({ tabs: { captureVisibleTab: (_w, _o, cb) => cb() } });
+  chrome.get("captureVisible = async () => { throw new Error(\"Either the '<all_urls>' or 'activeTab' permission is required.\"); }");
+  await chrome.send(RETRY, 8); await chrome.settle();
+  assert.match(chrome.told[0][1].error, /Click the Catsnip icon/);
+  assert.equal(chrome.opened.length, 0);
+});
+test("Try again: with the asking editor gone, the result opens in a new one", async () => {
+  const t = loadRetry({ tabs: { sendMessage: async () => { throw new Error("Receiving end does not exist."); } } });
+  await t.send(RETRY, 8); await t.settle();
+  assert.equal(t.opened.length, 1);
+  assert.match(t.opened[0], /job=/);
+});
+test("Try again on a region: cancelling the marquee goes back to the editor", async () => {
+  const t = loadRetry();
+  await t.send({ ...RETRY, mode: "region" }, 8); await t.settle();
+  assert.deepEqual(t.front, [5]);
+  await t.send({ type: "snip-overlay-cancel" }, 5); await t.settle();
+  assert.deepEqual(t.front, [5, 8]);
+  assert.equal(t.told.length + t.opened.length, 0);
+});

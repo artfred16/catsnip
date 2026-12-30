@@ -23,7 +23,7 @@ overview and `GUIDELINES.md` for development conventions.
   shipped scripts as-is into a `node:vm` context with `chrome.*` + DOM stubs and pulls out their
   functions — no build, no export plumbing. Cover pure logic (crop/region math, stitching, history,
   step markers) there; still smoke-test real capture by hand (see `GUIDELINES.md`).
-- Current version: `manifest.json` → `version` (currently `1.1.0`).
+- Current version: `manifest.json` → `version` (currently `1.2.0`).
 
 ## Commands
 
@@ -43,9 +43,10 @@ Each has a matching skill in `.claude/skills/` — see [Skills](#skills). Cuttin
 | --- | --- | --- |
 | `manifest.json` | MV3 manifest: name, permissions, `action` popup, `background` service worker, `snip-region` command, `wasm-unsafe-eval` CSP (for OCR). | — |
 | `popup.html/.css/.js` | **Launcher.** Pick a mode (region / visible / full page / screen-or-window); message the worker and close so the overlay or desktop picker can take focus. | `start`, `PAGE_MODES`, `RESTRICTED` |
-| `background.js` | **Service worker.** Runs the three in-browser engines and hands a captured snip to the editor as a Blob via IndexedDB. | `startSnip`, `captureFullPage`, `cropToRegion`, `idbPut`/`idbPrune`, `pendingRegion`, `MAX_DIM`/`MAX_AREA` |
+| `background.js` | **Service worker.** Runs the three in-browser engines and hands a captured snip to the editor as a Blob via IndexedDB. | `startSnip`, `captureFullPage`, `pageProgress`, `fullPageRuns`, `cropToRegion`, `idbPut`/`idbPrune`, `pendingRegion`, `MAX_DIM`/`MAX_AREA` |
 | `overlay.js` / `overlay.css` | **Region marquee** (injected content script). Shows the frozen clean shot and reports the dragged rectangle (CSS px + dpr). | `snip-overlay-selected`, `snip-overlay-cancel` |
-| `editor.html/.css/.js` | **Editor tab.** Claims the snip (or captures a desktop frame here), then crop / annotate / OCR / gallery / copy / save / ZIP. | `addSnip`, `render`, `flatten`, `drawOp`, `applyCrop`, `runOCR`, `captureDesktop`, history (`pushHistory`/`undo`/`redo`) |
+| `editor.html/.css/.js` | **Editor tab.** Claims the snip (or captures a desktop frame here), then crop / annotate / OCR / gallery / copy / save / ZIP. | `addSnip`, `isBlank`, `render`, `drawOp`, `applyCrop`, `markShows`, `runOCR`, `captureDesktop`, history (`pushHistory`/`undo`/`redo`) |
+| `encode.js` | **Encoding worker** of the editor page: bitmap in, PNG/JPEG Blob out. | — |
 | `lib/jszip.min.js` | **Vendored** ZIP lib for "Save all". No network/CDN. | — |
 | `lib/tesseract/*` | **Vendored** OCR engine + English model (via `fetch-ocr.sh`; gitignored). Loaded only from local URLs. | — |
 | `icons/icon.svg`, `icons/icon-16.svg` | Hand-written icon sources (white cat head in corner brackets + yellow scissors; simplified 16px variant). `render-icons.sh` is the no-MCP rasterizer. | — |
@@ -71,6 +72,12 @@ A snip is captured one of four ways; the result always lands in the **editor tab
    limit (`CAPTURE_GAP_MS`); stops if scrolling stalls and trims the blank tail; restores scroll.
    `position:fixed`/`sticky` bars (headers/footers/CTAs) are tagged (`pageMarkFixed`) and shown
    on the **first tile only** (`pageSetFixedHidden`), so they don't repeat down every cut.
+   The pre-pass re-measures as it scrolls (`pageHeight`), so lazy-loaded parts are captured too, up to
+   the caps; a page that still grows after that is flagged (`grew`) and the editor says so. Meanwhile
+   `pageProgress` shows a pill in the page with **Stop & keep** and **Cancel** (or Esc), and
+   `pageProgressHide` takes it away before every shot. Stop & keep ends the picture at the last captured
+   row (`stopped`); pressed while the page is still being read, it captures the part read so far. Cancel,
+   stop, failure and success all end in `pageRestore`.
 4. **Desktop** ("outside the browser") — captured **in the editor tab**, not the worker,
    because `getUserMedia` needs a DOM. `chrome.desktopCapture.chooseDesktopMedia(["screen",
    "window"])` → `getUserMedia` desktop stream → grab one video frame to a canvas.
@@ -100,10 +107,13 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   (`hitTest`/`handleAt`) and `applyMove`/`applyResize` mutate the selected op in **content
   space** (`canvasPoint` subtracts the frame padding; handle sizes use `scaleFactor`). Geometry
   per type lives in `getBBox`/`handlePoints`/`applyMove`/`applyResize`. `drawSelection` (dashed
-  box + handles) is drawn **only on the live canvas**, never in `compose`/`flatten`, so it never
+  box + handles) is drawn **only on the live canvas**, never in `compose`/`ocrImage`, so it never
   leaks into exports/OCR. `pushHistory` records one undo step per discrete edit; selection is
   cleared on undo/redo/`setActive`/`applyCrop`/tool-switch.
-- **Blur/redact** samples `snip.base` (the original pixels), so it genuinely obscures content.
+- **Blur/redact** samples `snip.base` (the original pixels), so it genuinely obscures content. Under a blur
+  `base` still holds the originals, also after a crop: **anything that leaves the editor must be painted
+  through `drawContent`, never copied from `base`.** `drawBlur` stays inside the picture, because sampling
+  past its edge gives see-through blocks. Text read before a blur or crop is removed (`clearHiddenText`).
 - **Numbered steps** (`step` tool, key N): each click drops `{type:"step", x, y, r, color, seq}` (center +
   radius; `r = stepRadius(width)`) and the tool stays active. The **number is not stored** — it's
   the op's rank by `seq` among step ops (`stepNumbers`, computed in `drawContent`), so deleting one
@@ -112,7 +122,8 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   ones in between shift. Array order stays the paint order. Digits use `contrastText(color)`.
 - **OCR results are tied to a history snapshot** (`ocrStillValid`): if the snip was edited while
   OCR ran, the result is dropped rather than cached (it could resurrect text that was just blurred).
-- **Crop** bakes the current annotations into a new, smaller `base` and clears the op list;
+- **Crop** cuts only the pixels (a new, smaller `base`). The ops move along (`applyMove`) and may reach past
+  the edge; ones with no paint inside (`markShows`) are dropped, so steps can be renumbered (a toast says so);
   undo restores the previous `base` + ops (history snapshots hold a `base` reference + a deep
   copy of the ops).
 - **Background frame** ("beautify") is a global, persisted presentation setting (`state.frame`),
@@ -120,19 +131,30 @@ expired". The popup awaits an immediate ack from the worker (so the message isn'
   padding/radius from the base size; `paintSnip` draws the chosen background, a rounded white
   backing (shadow), then clips + translates and draws the content. `canvasPoint` subtracts the
   padding so annotation/crop coords stay in content space regardless of the frame.
-- **Two composites:** `flatten(snip)` = content only (base + ops), used by **OCR**.
-  `compose(snip)` = the framed output, used by **copy / save / Save-all / thumbnails**.
+- **Two composites:** `ocrImage(snip)` = content only (base + ops) without the step markers, for **OCR**.
+  `compose(snip, scale)` = the framed output, used by **copy / save / Save-all**.
 - **Grab-text mode** (`state.textSelect`) is separate from editing: `ocrRecognize` + `extractLines`
   get per-line boxes, `buildTextLayer` overlays invisible, selectable `.tl-line` divs (positioned
   by `fm.pad`+`ds`, width-fit via `scaleX`) inside `.canvas-shell`; the user drag-selects and
   copies natively (in this mode `onKey` leaves ⌘C/⌘A native). It's a DOM overlay — never in
-  `compose`/`flatten`, so exports are unaffected. `runOCR` (side panel) shares `ocrRecognize`.
+  `compose`/`ocrImage`, so exports are unaffected. `runOCR` (side panel) shares `ocrRecognize`.
+- **Blank captures:** `isBlank` (every pixel the same; stops at the first that differs) sets `snip.blank`, and
+  `#blank-bar` offers **Try again** / **Keep it**. A screen is captured again in the editor; for a page the
+  editor sends `snip-retry`, the worker goes back to that tab (`from` in `startSnip`) and answers the same
+  editor with `snip-again` (a job or an error). The new snip replaces the blank one unless that was kept or
+  marked. A failed capture never replaces or removes a snip (`captureFailed`). `activeTab` lasts until the
+  tab moves to another site; then only a click on the icon helps, and the error says so.
 - **Very tall snips:** `#view` may hold fewer pixels than the picture (`MAX_VIEW_AREA`), so never use
   `view.width` as the picture's width — use `frameMetrics(snip).outW`. Mid-drag, `render` repaints only
   the visible part. `frameMetrics` shrinks the padding to stay inside `MAX_OUT_AREA`. Canvas shadows
   ignore the context's scale: set them with `setShadow`. OCR reads tall pictures in bands (`ocrBands`)
   because Tesseract refuses a side over 32767 px.
-- **Export** = `compose(snip)` → PNG/JPEG/clipboard/ZIP.
+- **Export** = `encodeSnip(snip, mime)` → PNG/JPEG/clipboard/ZIP, at 1× or 2× (`state.exportScale`). 2× is of
+  the captured pixels, whatever the screen: those are doubled exactly (no smoothing, no added detail) and
+  marks, text and frame are drawn at that size. Over the limits (`fitsDouble`) it saves at 1× and says so.
+  Encode with `canvasToBlob` (worker), never a bare
+  `canvas.toBlob`: Chrome runs that in the page's idle time and may start it 1 to 7 s late. Measuring
+  this from a test that polls the page hides it, because the polling makes Chrome draw frames.
 
 ## Invariants — do not break
 

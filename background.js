@@ -30,6 +30,7 @@ const MAX_DIM = 64000;
 const MAX_AREA = 64 * 1024 * 1024; // stitched-canvas area budget (device px) — keeps memory sane
 const SETTLE_MS = 250;            // let the page settle after a scroll
 const CAPTURE_GAP_MS = 550;       // stay under captureVisibleTab's rate limit
+const GROW_WAIT_MS = 600;         // how long the page gets, at its bottom, to load more
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RESTRICTED = /^(chrome|edge|brave|about|devtools|view-source|chrome-extension|moz-extension):|^https?:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com)/i;
@@ -40,6 +41,10 @@ function hostOf(url) { try { return new URL(url).host || ""; } catch { return ""
 // Region captures waiting for the user's marquee selection (tabId -> { dataUrl, source }).
 // The captured snip itself is handed to the editor via IndexedDB (see idbPut), not memory.
 const pendingRegion = new Map();
+
+// Full-page captures under way (tabId -> { cancelled, stopped }), so the buttons on the page's pill can reach them.
+const fullPageRuns = new Map();
+const CANCELLED = new Error("Full-page capture cancelled.");
 
 /* ---------- promisified chrome APIs ---------- */
 function captureVisible(windowId) {
@@ -170,14 +175,21 @@ function pageMetrics() {
       if (r.height >= vh0 * 0.5 && area > bestArea) { bestArea = area; el = n; }
     }
   }
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = window.devicePixelRatio || 1, winX = window.scrollX, winY = window.scrollY;
   if (el) {
     el.setAttribute("data-snip-scroller", "1");
     const r = el.getBoundingClientRect();
     return { useEl: true, dpr, vw: el.clientWidth, vh: el.clientHeight, sh: el.scrollHeight,
-      rx: Math.max(0, r.left), ry: Math.max(0, r.top), scrollY: el.scrollTop, winY: window.scrollY };
+      rx: Math.max(0, r.left), ry: Math.max(0, r.top), scrollY: el.scrollTop, winX, winY };
   }
-  return { useEl: false, dpr, vw: vw0, vh: vh0, sh: docScrollH, rx: 0, ry: 0, scrollY: window.scrollY, winY: window.scrollY };
+  return { useEl: false, dpr, vw: vw0, vh: vh0, sh: docScrollH, rx: 0, ry: 0, scrollY: winY, winX, winY };
+}
+// The scroller's height right now: lazy loading can add to it after pageMetrics measured it.
+function pageHeight() {
+  const el = document.querySelector('[data-snip-scroller="1"]');
+  if (el) return el.scrollHeight;
+  const de = document.scrollingElement || document.documentElement;
+  return Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0);
 }
 function pageScrollTo(y) {
   const el = document.querySelector('[data-snip-scroller="1"]');
@@ -189,8 +201,65 @@ function pagePrep() {
   // Hide scrollbars (window + inner) and force instant scrolling for a clean, jump-free stitch.
   const s = document.createElement("style");
   s.id = "__snip_prep";
-  s.textContent = "::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}html{scroll-behavior:auto!important}";
+  s.textContent = "::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}html,[data-snip-scroller]{scroll-behavior:auto!important}";
   (document.head || document.documentElement).appendChild(s);
+}
+// The progress pill: drawn in the page because the toolbar icon is often unpinned, and a badge can't
+// hold buttons. captureVisibleTab would photograph it, so pageProgressHide takes it away before
+// every shot. It lives in a closed shadow root so the site's styles don't reach it.
+// `canStop`: offer "Stop & keep" too (end here, open what has been captured).
+function pageProgress(text, ratio, canStop) {
+  let p = window.__SNIP_PROGRESS;
+  if (!p) {
+    const host = document.createElement("div"), root = host.attachShadow({ mode: "closed" });
+    const add = (tag, css, parent) => { const n = document.createElement(tag); n.style.cssText = css; parent.appendChild(n); return n; };
+    host.id = "__snip_progress";
+    host.style.cssText = "all:initial;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647";
+    const pill = add("div", "position:relative;overflow:hidden;display:flex;align-items:center;gap:12px;padding:8px 8px 8px 16px;border-radius:999px;background:rgba(17,24,39,.92);color:#fff;font:500 13px/1.2 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.3)", root);
+    const bar = add("div", "position:absolute;left:0;bottom:0;height:3px;width:0;background:#60a5fa", pill);
+    const label = add("span", "", pill);
+    const button = (text, title, onPress) => {
+      const b = add("button", "all:unset;cursor:pointer;padding:4px 10px;margin-left:-4px;border-radius:999px;background:rgba(255,255,255,.18);font-weight:600", pill);
+      b.textContent = text; b.title = title;
+      b.addEventListener("pointerdown", onPress);   // not only "click": the pill may be hidden for a shot between press and release
+      b.addEventListener("click", onPress);         // keyboard
+      return b;
+    };
+    // One press is one message ("pointerdown" is followed by "click"). The buttons turn invisible but keep
+    // their place, so that a double-click on one can't land on the other.
+    const press = (type, note) => {
+      label.textContent = note;
+      p.pressedAt = Date.now();
+      stop.style.visibility = cancel.style.visibility = "hidden";
+      // No worker to answer (the extension was reloaded mid-capture): at least don't leave the pill behind.
+      const gone = () => { host.remove(); window.removeEventListener("keydown", onKey, true); };
+      try { chrome.runtime.sendMessage({ type }).catch(gone); } catch { gone(); }
+    };
+    const doCancel = () => { p.cancelled = true; press("snip-fullpage-cancel", "Cancelling…"); };
+    const stop = button("Stop & keep", "Stop here and keep what has been captured", () => press("snip-fullpage-stop", p.reading ? "Keeping the part read so far…" : "Stopping…"));
+    const cancel = button("Cancel", "Cancel (Esc)", doCancel);
+    const onKey = (e) => { if (e.key === "Escape" && e.isTrusted) { e.preventDefault(); e.stopImmediatePropagation(); doCancel(); } };
+    window.addEventListener("keydown", onKey, true);
+    p = window.__SNIP_PROGRESS = { host, label, bar, stop, cancel, onKey, pressedAt: 0, reading: true, cancelled: false };
+  }
+  if (!p.host.isConnected) document.documentElement.appendChild(p.host);   // first time, or the site threw it out
+  p.host.style.removeProperty("display");
+  if (p.cancelled) return;
+  if (Date.now() - p.pressedAt > 600) p.stop.style.visibility = p.cancel.style.visibility = "visible";   // not under a double-click
+  p.reading = ratio == null;
+  p.stop.style.display = canStop ? "" : "none";
+  p.label.textContent = ratio == null ? text : `${text} ${Math.round(ratio * 100)}%`;
+  p.bar.style.width = `${(ratio || 0) * 100}%`;
+}
+// Resolves once frames without the pill have been drawn. The timer is for a tab that draws none.
+function pageProgressHide() {
+  const p = window.__SNIP_PROGRESS;
+  if (!p) return;
+  p.host.style.setProperty("display", "none", "important");
+  return new Promise((r) => {
+    setTimeout(r, 500);
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
 }
 // Hide elements that are *genuinely* pinned to the viewport (sticky headers, footers, cookie/CTA
 // bars) so they don't repeat in every stitched tile. Run fresh AT EACH tile (not just scroll 0)
@@ -233,25 +302,33 @@ function pageHideFixedNow() {
   if (sc) sc.scrollTop = scY0 + D; else window.scrollTo(0, winY0 + D);
   for (let i = 0; i < cand.length; i++) {
     if (Math.abs(cand[i].el.getBoundingClientRect().top - cand[i].top0) <= 1) {  // didn't move → pinned
-      cand[i].el.setAttribute("data-snip-fixed", "");
+      const st = cand[i].el.style;   // the tag keeps the site's own inline value, for pageRestore
+      cand[i].el.setAttribute("data-snip-fixed", `${st.getPropertyValue("visibility")} ${st.getPropertyPriority("visibility")}`.trim());
       cand[i].el.style.setProperty("visibility", "hidden", "important");
     }
   }
   if (sc) sc.scrollTop = scY0; else window.scrollTo(0, winY0);   // restore the tile's scroll
 }
-function pageRestore(scrollY, winY) {
+function pageRestore(scrollY, winY, winX) {
+  const p = window.__SNIP_PROGRESS;
+  if (p) { p.host.remove(); window.removeEventListener("keydown", p.onKey, true); window.__SNIP_PROGRESS = null; }
   const s = document.getElementById("__snip_prep");
   if (s) s.remove();
   const unhide = (root) => {
     const fx = root.querySelectorAll("[data-snip-fixed]");
-    for (let i = 0; i < fx.length; i++) { fx[i].style.removeProperty("visibility"); fx[i].removeAttribute("data-snip-fixed"); }
+    for (let i = 0; i < fx.length; i++) {
+      const [value, priority] = fx[i].getAttribute("data-snip-fixed").split(" ");
+      if (value) fx[i].style.setProperty("visibility", value, priority || ""); else fx[i].style.removeProperty("visibility");
+      fx[i].removeAttribute("data-snip-fixed");
+    }
     const all = root.querySelectorAll("*");
     for (let i = 0; i < all.length; i++) if (all[i].shadowRoot) unhide(all[i].shadowRoot);
   };
   unhide(document);                                              // walk shadow roots too, or they stay hidden forever
   const el = document.querySelector('[data-snip-scroller="1"]');
-  if (el) { el.scrollTop = scrollY; el.removeAttribute("data-snip-scroller"); window.scrollTo(0, winY); }
-  else window.scrollTo(0, scrollY);
+  // "instant": with the prep style gone, a smooth-scrolling site would animate all the way back.
+  if (el) { el.scrollTo({ top: scrollY, behavior: "instant" }); el.removeAttribute("data-snip-scroller"); }
+  window.scrollTo({ left: winX, top: winY, behavior: "instant" });
 }
 
 /* ---------- full-page scroll-and-stitch ---------- */
@@ -271,8 +348,9 @@ function tileSlice(ay, vh, fullH, dpr, srcY, bmpH) {
 // tall page doesn't allocate a canvas that fails to create/encode. A page that doesn't fit at the
 // screen's full sharpness (Retina / zoomed in) is saved at 1 px per CSS px instead: the whole page at
 // normal sharpness beats a sharp top half. 1:1 and nothing in between, because tiles then still start
-// on whole pixels, so the joins stay exact. Only what doesn't fit even so is cut off. Pure — unit-tested.
-function planFullPage(vw, sh, dpr) {
+// on whole pixels, so the joins stay exact. Only what doesn't fit even so is cut off. `keepSharp` skips
+// that step, for a page that has no end: there is no "whole page" to gain. Pure — unit-tested.
+function planFullPage(vw, sh, dpr, keepSharp) {
   const at = (scale) => {
     const width = Math.max(1, Math.round(vw * scale));
     const maxH = Math.min(MAX_DIM, Math.floor(MAX_AREA / width));
@@ -280,27 +358,51 @@ function planFullPage(vw, sh, dpr) {
     return { scale, width, fullH, height: Math.max(1, Math.round(fullH * scale)), truncated: sh > fullH, reduced: scale < dpr };
   };
   const full = at(dpr);
-  return full.truncated && dpr > 1 ? at(1) : full;
+  return full.truncated && dpr > 1 && !keepSharp ? at(1) : full;
 }
 
+// Resolves to null when the person cancelled. "Stop & keep" ends it early instead (`stopped`): during the
+// stitch the picture ends with the last tile taken; while the page is still being read, the part read so
+// far is captured (nothing has been photographed yet), and a second press can cut that short as well.
 async function captureFullPage(tab) {
-  const tabId = tab.id;
+  const tabId = tab.id, run = { cancelled: false, stopped: false };
   const exec = async (func, args) => {
     const r = await chrome.scripting.executeScript({ target: { tabId }, func, args: args || [] });
     return r && r[0] ? r[0].result : null;
   };
-  const m = await exec(pageMetrics);
-  if (!m) throw new Error("Couldn't read the page — it may be a restricted page.");
-  if (!m.vw || !m.vh) throw new Error("Couldn't read the page viewport.");
-  await exec(pagePrep);
+  const pause = async (ms) => { await sleep(ms); if (run.cancelled) throw CANCELLED; };
+  const progress = (text, ratio, canStop) => exec(pageProgress, [text, ratio, canStop]).catch(() => {});
+  fullPageRuns.set(tabId, run);
+  let m = null;
   try {
-    const dpr = m.dpr, step = Math.max(1, m.vh);
-    // Pre-pass: scroll through to trigger lazy-loaded content, then back to the top.
-    for (let y = 0; y < m.sh; y += step) { await exec(pageScrollTo, [y]); await sleep(60); }
-    await exec(pageScrollTo, [0]);
-    await sleep(SETTLE_MS);
+    m = await exec(pageMetrics);
+    if (!m) throw new Error("Couldn't read the page — it may be a restricted page.");
+    if (!m.vw || !m.vh) throw new Error("Couldn't read the page viewport.");
+    await exec(pagePrep);
+    await progress("Reading the page…", null, true);
 
-    const plan = planFullPage(m.vw, m.sh, dpr);
+    const dpr = m.dpr, step = Math.max(1, m.vh);
+    // Pre-pass: scroll through to trigger lazy-loaded content, then back to the top. The page may get
+    // taller on the way, so measure as we go and follow it, but never past what one picture can hold:
+    // an endless feed stops there.
+    const limit = planFullPage(m.vw, Infinity, dpr).fullH;
+    let sh = m.sh, stopped = false;
+    const grown = async () => { const h = await exec(pageHeight); if (!(h > sh)) return false; sh = h; return true; };
+    for (let y = 0; y < Math.min(sh, limit); y += step) {
+      await exec(pageScrollTo, [y]);
+      await pause(60);
+      await grown();
+      // At the bottom, give a slow loader a moment before calling it the end.
+      if (y > 0 && y + step >= sh) for (let t = 0; t < GROW_WAIT_MS && !run.stopped && !(await grown()); t += 100) await pause(100);
+      if (run.stopped) { stopped = y + step < sh; sh = Math.min(sh, y + step); break; }
+    }
+    await exec(pageScrollTo, [0]);
+    await pause(SETTLE_MS);
+    run.stopped = false;   // that press is dealt with; the next one is about the stitch
+
+    // A page that fitted sharp when we started and then outgrew the limit is endless: keep it sharp.
+    const endless = sh > limit && !planFullPage(m.vw, m.sh, dpr).reduced;
+    const plan = planFullPage(m.vw, sh, dpr, endless);
     const { fullH, reduced } = plan, k = plan.scale / dpr;   // k: picture px per captured px
     let truncated = plan.truncated;
     const canvas = new OffscreenCanvas(plan.width, plan.height);
@@ -309,17 +411,23 @@ async function captureFullPage(tab) {
     const srcX = Math.round(m.rx * dpr), srcY = Math.round(m.ry * dpr);
 
     let y = 0, first = true, prevAy = -1, bottomDev = 0;
+    const enough = () => run.stopped && bottomDev > 0;       // never stop with an empty picture
     while (y < fullH) {
       const actualY = await exec(pageScrollTo, [y]);
       const ay = typeof actualY === "number" ? actualY : y;
       if (y > 0 && ay <= prevAy) { truncated = true; break; }  // can't scroll further — stop (avoid redrawing the top)
       prevAy = ay;
-      if (!first) await sleep(CAPTURE_GAP_MS); else first = false;
-      await sleep(SETTLE_MS);
+      await progress("Snipping the page…", Math.min(1, ay / fullH), true);
+      if (!first) await pause(CAPTURE_GAP_MS); else first = false;
+      if (enough()) break;
+      await pause(SETTLE_MS);
+      await exec(pageProgressHide);
       // On every tile after the top one, hide whatever is pinned to the viewport *now* (catches
       // headers that only become fixed once scrolled). The top tile keeps them, so each shows once.
       // Run after the settle (so the site's own scroll handler has applied), just before capture.
-      if (ay > 0) { await exec(pageHideFixedNow); await sleep(80); }
+      if (ay > 0) await exec(pageHideFixedNow);
+      await pause(80);
+      if (enough()) break;
       // captureVisibleTab reads whatever tab is in front of the window. If the user switched tabs
       // mid-stitch we'd silently splice another page into this one — stop instead.
       const cur = await chrome.tabs.get(tabId).catch(() => null);
@@ -334,6 +442,11 @@ async function captureFullPage(tab) {
       if (ay + m.vh >= fullH - 1) break;
       y += step;
     }
+    if (bottomDev < canvas.height && enough()) stopped = true;
+    if (stopped) truncated = false;                          // their choice, not our limit
+    // Taller again since the pre-pass: that part isn't in the picture, so the editor says so.
+    const grew = !truncated && !stopped && (await exec(pageHeight)) > sh + 8;
+    await progress("Putting the picture together…", 1, false);
     // If we couldn't reach the bottom, trim the unused (blank) tail rather than padding with white.
     let out = canvas;
     if (bottomDev > 0 && bottomDev < canvas.height) {
@@ -341,22 +454,39 @@ async function captureFullPage(tab) {
       out.getContext("2d").drawImage(canvas, 0, 0);
     }
     const blob = await out.convertToBlob({ type: "image/png" });
-    return { blob, mime: "image/png", width: out.width, height: out.height, truncated, reduced };
+    if (run.cancelled) return null;
+    return { blob, mime: "image/png", width: out.width, height: out.height, truncated, reduced, grew, stopped };
+  } catch (e) {
+    if (e === CANCELLED) return null;
+    throw e;
   } finally {
-    await exec(pageRestore, [m.scrollY, m.winY]).catch(() => {});
+    if (m) await exec(pageRestore, [m.scrollY, m.winY, m.winX || 0]).catch(() => {});
+    fullPageRuns.delete(tabId);
   }
 }
 
 /* ---------- editor handoff ---------- */
-function openEditor(params) {
+// Bring a tab to the front, window and all.
+async function toFront(tabId) {
+  const tab = await chrome.tabs.update(tabId, { active: true });
+  await chrome.windows.update(tab.windowId, { focused: true });
+  return tab;
+}
+// `from` ({ editorId, snipId }) is set for "Try again" on a blank snip: the result, or the error, goes back
+// to the editor that asked, where the other snips are. If that tab is gone, a new one opens as usual.
+async function openEditor(params, from) {
+  if (from) {
+    const got = await chrome.tabs.sendMessage(from.editorId, { type: "snip-again", snipId: from.snipId, ...params }).catch(() => null);
+    if (got && got.ok) return toFront(from.editorId);
+  }
   const qs = new URLSearchParams(params).toString();
   return createTab({ url: chrome.runtime.getURL(`editor.html?${qs}`) });
 }
-async function stashAndOpen(snip, source, mode) {
+async function stashAndOpen(snip, source, mode, tabId, from) {
   const id = uid();
-  await idbPut(id, { blob: snip.blob, mime: snip.mime, width: snip.width, height: snip.height, truncated: !!snip.truncated, reduced: !!snip.reduced, source, mode, ts: Date.now() });
+  await idbPut(id, { blob: snip.blob, mime: snip.mime, width: snip.width, height: snip.height, truncated: !!snip.truncated, reduced: !!snip.reduced, grew: !!snip.grew, stopped: !!snip.stopped, source, mode, tabId, ts: Date.now() });
   await idbPrune();
-  await openEditor({ job: id });
+  await openEditor({ job: id }, from);
 }
 
 /* ---------- mode entry points ---------- */
@@ -365,15 +495,22 @@ async function getActiveTab() {
   return tab || null;
 }
 
-async function startSnip(mode) {
+// `from`: see openEditor. `from.tabId` is then the page to capture again.
+async function startSnip(mode, from) {
   // Desktop capture happens in the editor (needs getUserMedia / a DOM).
   if (mode === "desktop") { await openEditor({ mode: "desktop" }); return; }
 
-  const tab = await getActiveTab();
+  let tab;
+  if (from) {
+    try { tab = await toFront(from.tabId); } catch { await openEditor({ error: "That page is closed. Open it and snip it again." }, from); return; }
+    await sleep(SETTLE_MS);   // a tab that was in the background has to be drawn first
+  } else tab = await getActiveTab();
   if (!tab || !tab.url || RESTRICTED.test(tab.url)) {
-    await openEditor({ error: "This page can't be captured (browser/system pages are off-limits). Try “Screen or window” instead, or open a normal web page." });
+    await openEditor({ error: "This page can't be captured (browser/system pages are off-limits). Try “Screen or window” instead, or open a normal web page." }, from);
     return;
   }
+  // The tab is being scrolled and photographed: a second snip would catch the first one's progress pill.
+  if (fullPageRuns.has(tab.id)) return;
   const source = hostOf(tab.url) || tab.title || "page";
 
   try {
@@ -384,7 +521,7 @@ async function startSnip(mode) {
       const probe = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => !!window.__SNIP_OVERLAY_ACTIVE }).catch(() => null);
       if (probe && probe[0] && probe[0].result) return;
       const dataUrl = await captureVisibleRetry(tab.windowId);
-      pendingRegion.set(tab.id, { dataUrl, source });
+      pendingRegion.set(tab.id, { dataUrl, source, from });
       // Pass the clean shot into the page's isolated world, then inject the overlay.
       await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ["overlay.css"] });
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: (img) => { window.__SNIP_IMAGE = img; }, args: [dataUrl] });
@@ -393,17 +530,21 @@ async function startSnip(mode) {
     }
     if (mode === "visible") {
       const snip = await dataUrlToSnip(await captureVisibleRetry(tab.windowId));
-      await stashAndOpen(snip, source, "visible");
+      await stashAndOpen(snip, source, "visible", tab.id, from);
       return;
     }
     if (mode === "fullpage") {
       const snip = await captureFullPage(tab);
-      await stashAndOpen(snip, source, "fullpage");
+      if (!snip) { if (from) await toFront(from.editorId).catch(() => {}); return; }   // cancelled: the page is back as it was, nothing to open
+      await stashAndOpen(snip, source, "fullpage", tab.id, from);
       return;
     }
   } catch (e) {
     pendingRegion.delete(tab.id);
-    await openEditor({ error: (e && e.message) || "Capture failed." });
+    let error = (e && e.message) || "Capture failed.";
+    // Chrome's permission ends when the tab moves on to another site, and only a click on the icon renews it.
+    if (from && /permission|cannot access/i.test(error)) error = "That page has changed. Click the Catsnip icon on it to snip it again.";
+    await openEditor({ error }, from);
   }
 }
 
@@ -416,6 +557,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // the capture runs detached and is kept alive by its own chrome.* calls. Any failure opens
     // the editor with an error message.
     startSnip(msg.mode).catch((e) => openEditor({ error: String((e && e.message) || e) }));
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  // "Try again" on a blank snip.
+  if (msg.type === "snip-retry") {
+    const from = { editorId: sender.tab.id, snipId: msg.snipId, tabId: msg.tabId };
+    startSnip(msg.mode, from).catch((e) => openEditor({ error: String((e && e.message) || e) }, from));
     sendResponse({ ok: true });
     return false;
   }
@@ -433,9 +582,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     pendingRegion.delete(tabId);
     cropToRegion(ctx.dataUrl, msg.rect, msg.dpr || 1, msg.view)
-      .then((snip) => stashAndOpen(snip, ctx.source, "region"))
+      .then((snip) => stashAndOpen(snip, ctx.source, "region", tabId, ctx.from))
       .then(() => sendResponse({ ok: true }))
-      .catch((e) => openEditor({ error: String((e && e.message) || e) }).then(() => sendResponse({ ok: false })));
+      .catch((e) => openEditor({ error: String((e && e.message) || e) }, ctx.from).then(() => sendResponse({ ok: false })));
     return true;
   }
 
@@ -443,9 +592,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // in-memory clean shot (pendingRegion) survives a selection that takes longer than ~30s.
   if (msg.type === "snip-overlay-ping") { sendResponse({ ok: pendingRegion.has(sender.tab && sender.tab.id) }); return false; }
 
+  if (msg.type === "snip-fullpage-cancel" || msg.type === "snip-fullpage-stop") {
+    const run = sender.tab && fullPageRuns.get(sender.tab.id);
+    if (run) run[msg.type === "snip-fullpage-stop" ? "stopped" : "cancelled"] = true;
+    sendResponse({ ok: !!run });
+    return false;
+  }
+
   if (msg.type === "snip-overlay-cancel") {
     const tabId = sender.tab && sender.tab.id;
-    if (tabId != null) pendingRegion.delete(tabId);
+    const ctx = pendingRegion.get(tabId);
+    pendingRegion.delete(tabId);
+    if (ctx && ctx.from) toFront(ctx.from.editorId).catch(() => {});
     sendResponse({ ok: true });
     return false;
   }

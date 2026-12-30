@@ -86,6 +86,10 @@
           <label><input type="radio" name="format" value="png" checked /><span>PNG</span></label>
           <label><input type="radio" name="format" value="jpeg" /><span>JPEG</span></label>
         </div>
+        <div class="segmented" role="radiogroup" aria-label="Export size" title="2× saves and copies at twice the captured size. The capture gains no detail; marks, text and the background are drawn sharp.">
+          <label><input type="radio" name="export-scale" value="1" checked /><span>1×</span></label>
+          <label><input type="radio" name="export-scale" value="2" /><span>2×</span></label>
+        </div>
         <button id="copy" class="btn btn-secondary" type="button">Copy</button>
         <button id="save" class="btn btn-primary" type="button">Save</button>
       </div>
@@ -103,6 +107,7 @@
         <input id="bg-radius" type="range" min="0" max="12" step="1" value="4" />
         <label class="bg-shadow"><input id="bg-shadow" type="checkbox" checked /><span>Shadow</span></label>
       </div>
+      <span id="export-size" class="export-size"></span>
     </div>
 
     <div class="body wrap">
@@ -116,6 +121,11 @@
       </aside>
 
       <section class="stage" id="stage">
+        <div id="blank-bar" class="ts-bar blank-bar" role="status" hidden>
+          <span id="blank-msg" class="ts-msg"></span>
+          <button id="blank-retry" class="link-btn" type="button">Try again</button>
+          <button id="blank-keep" class="link-btn" type="button">Keep it</button>
+        </div>
         <div id="text-select-bar" class="ts-bar" hidden>
           <span id="ts-msg" class="ts-msg">Text mode — drag to select, then ⌘/Ctrl+C to copy.</span>
           <button id="ts-copy-all" class="link-btn" type="button">Copy all text</button>

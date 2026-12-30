@@ -18,7 +18,7 @@ FILES=(
   overlay.js overlay.css
   popup.html popup.css popup.js
   about.html about.css about.js
-  editor.html editor.css editor.js
+  editor.html editor.css editor.js encode.js
   lib/jszip.min.js
   icons/icon16.png icons/icon32.png icons/icon48.png icons/icon128.png
 )

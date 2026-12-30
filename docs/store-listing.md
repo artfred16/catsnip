@@ -34,14 +34,15 @@ Catsnip is a fast, private screenshot tool. Capture anything — a dragged regio
 CAPTURE
 • Region — drag a box anywhere on the page (also on a keyboard shortcut)
 • Visible area — the current viewport in one click
-• Full page — scroll and stitch the whole page, even pages that scroll inside a panel
+• Full page — scroll and stitch the whole page, even pages that scroll inside a panel. See the progress, cancel, or stop early and keep what you have
 • Screen or window — capture any display or app window, even with the browser minimized
+• If a capture comes out blank, Catsnip tells you and offers to try again
 
 EDIT
 • Arrows, rectangles, ellipses, pen, highlighter, text, numbered step markers you can reorder, and blur / redact
 • Select, move, resize, restyle, and delete any markup — undo/redo everything
 • Type text directly on the image; double-click to edit it in place
-• Crop to exactly what you want
+• Crop to exactly what you want — your markup stays editable
 • Drop your snip on a clean background — gradients, solid, transparent, or a custom color — with rounded corners and a soft shadow
 
 GET THE TEXT (OCR — fully offline)
@@ -50,6 +51,7 @@ GET THE TEXT (OCR — fully offline)
 
 SAVE & SHARE
 • Copy to the clipboard, save as PNG or JPEG, or export several snips as a ZIP
+• Save at 1× or 2× size, with markup drawn sharp at 2×
 
 PRIVATE BY DESIGN
 • No accounts, no servers, no analytics, no remote code
@@ -85,11 +87,11 @@ Capture (and, for region selection, overlay) the current tab only, after the use
 ```
 - `tabs`
 ```
-Read the active tab's URL/title to name the saved snip and to refuse capturing restricted browser pages, and to open the editor tab.
+Read the active tab's URL/title to name the saved snip and to refuse capturing restricted browser pages, to open the editor tab, and to return to the captured tab when the user presses "Try again" on a blank capture.
 ```
 - `scripting`
 ```
-Inject the region-selection overlay and measure/scroll the page for full-page capture, on the active tab the user is capturing.
+Inject the region-selection overlay, and measure/scroll the page and show the progress with its Cancel button for full-page capture, on the tab the user is capturing.
 ```
 - `desktopCapture`
 ```
@@ -101,7 +103,7 @@ Save the finished screenshot (PNG/JPEG) or a ZIP of multiple snips to the user's
 ```
 - `storage`
 ```
-Remember the user's preferences only (annotation color and size, export format, background-frame settings). No screenshot content is stored.
+Remember the user's preferences only (annotation color and size, export format and size, background-frame settings). No screenshot content is stored.
 ```
 - `clipboardWrite`
 ```

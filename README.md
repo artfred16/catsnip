@@ -37,7 +37,10 @@ A Chrome extension that captures a region, the visible tab, a full scrolling pag
   **rounded corners** and a soft shadow. Pick from a dozen-plus **gradient** presets, solid or
   **transparent**, or choose your **own custom color**; tune padding + corner radius. Turn it
   off for a raw screenshot.
-- **Crop** — trim to exactly what you want; it becomes the new image (and undo brings it back).
+- **Crop** — trim to exactly what you want; it becomes the new image (and undo brings it back). Your marks
+  move with it and stay editable; ones left outside go, and the remaining steps are renumbered.
+- **Blank capture warning** — if a snip is one flat color and nothing else, the editor says so and offers
+  **Try again**, or **Keep it** if an empty page is what you wanted.
 - **Text recognition (OCR)** — runs **fully offline** against a vendored Tesseract engine, two ways:
   - **Grab text** — a select-to-copy *mode*: the recognized text is overlaid in place on the
     image so you can **drag-select and ⌘/Ctrl+C copy straight off the screenshot** (like macOS
@@ -45,7 +48,7 @@ A Chrome extension that captures a region, the visible tab, a full scrolling pag
   - **Extract text** — dumps all recognized text into a side panel to copy.
 - **Session gallery** — keep multiple snips, switch between them, remove any.
 - **Copy & save** — copy a PNG to the clipboard, save **PNG or JPEG**, or **Save all** as a
-  ZIP.
+  ZIP, at **1× or 2×** the captured size (marks, text and background are drawn sharp at 2×).
 - **Private by design** — no network, no analytics, no remote code; captured pixels never
   touch storage.
 

@@ -37,7 +37,7 @@ const BACKGROUNDS = [
 ];
 
 const state = {
-  snips: [], activeId: null, tool: "select", selectedId: null, editingId: null, textSelect: false, color: "#ef4444", width: 4, format: "png", jpegQuality: 0.92,
+  snips: [], activeId: null, tool: "select", selectedId: null, editingId: null, textSelect: false, color: "#ef4444", width: 4, format: "png", exportScale: 1, jpegQuality: 0.92,
   // Frame is a global presentation setting (like the export format) — applied at render/export
   // time, persisted, and NOT part of the per-snip undo history.
   frame: { enabled: true, bg: "violet", customColor: "#1e293b", paddingRatio: 0.08, radiusRatio: 0.04, shadow: true },
@@ -48,6 +48,7 @@ let textEditor = null;       // { opId, isNew, x, y, color, size } while the inl
 let ocrRunToken = 0;         // invalidates an in-flight Grab-text OCR when the user exits/switches
 // Pixel budgets for very tall pages (a snip itself is at most 64M px, see MAX_AREA in background.js).
 const MAX_OUT_AREA = 128 * 1024 * 1024;  // framed picture: the frame's padding shrinks to stay inside it
+const MAX_EXPORT_SIDE = 64000;           // px a side for a 2× export (MAX_DIM in background.js)
 const MAX_VIEW_AREA = 48 * 1024 * 1024;  // on-screen canvas: above this it is drawn smaller; exports are not
 const HANDLE = 7;            // selection-handle half-size, in SCREEN px
 const objectUrls = new Map(); // download id -> blob url (revoked when the download settles)
@@ -72,13 +73,18 @@ function isEditable(el) { return el && (el.tagName === "INPUT" || el.tagName ===
 function formatInfo() { return state.format === "jpeg" ? { mime: "image/jpeg", ext: "jpg" } : { mime: "image/png", ext: "png" }; }
 
 let toastTimer = null;
-function toast(msg, kind) {
+// `sticky` stays until the next toast replaces it (work under way).
+function toast(msg, kind, sticky) {
   const el = $("#toast");
   el.textContent = msg;
   el.className = "toast" + (kind ? " " + kind : "");
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 2400);
+  if (!sticky) toastTimer = setTimeout(() => { el.hidden = true; }, Math.max(2400, msg.length * 55));   // longer text, longer time
+}
+// Resolves after the next paint, so a message shows before work that blocks the page. (No paint: go on.)
+function nextPaint() {
+  return new Promise((r) => { setTimeout(r, 100); requestAnimationFrame(() => setTimeout(r, 0)); });
 }
 
 function show(which) {
@@ -134,22 +140,36 @@ function pushHistory(snip) {
   snip.history.push(snap);
   snip.histIndex = snip.history.length - 1;
   snip.ocrLines = null; snip.ocrText = "";   // content changed → cached OCR is stale (and could leak redacted text)
+  clearHiddenText(cur, snap);
   updateUndoRedo();
 }
-function restore(snip, snap) { snip.base = snap.base; snip.annotations = snap.ann.map(cloneOp); snip.ocrLines = null; snip.ocrText = ""; }
+function restore(snip, snap) {
+  clearHiddenText(snapshot(snip), snap);
+  snip.base = snap.base; snip.annotations = snap.ann.map(cloneOp); snip.ocrLines = null; snip.ocrText = "";
+}
+// The Extract-text panel still shows what was read before. After a crop or a change to a blur that text may
+// hold words that are hidden now, so take it away. Other marks hide nothing: leave the text to be copied.
+function clearHiddenText(before, after) {
+  const blurs = (s) => JSON.stringify(s.ann.filter((o) => o.type === "blur"));
+  if (!$("#ocr-text").value || (before.base === after.base && blurs(before) === blurs(after))) return;
+  $("#ocr-text").value = "";
+  ocrStatus("The snip changed. Run Extract text again.");
+}
 
-function addSnip({ base, mode, source, truncated, reduced }) {
-  const snip = { id: uid(), name: defaultName(source, mode), mode, source, base, annotations: [], history: [], histIndex: -1, ocrText: "", truncated: !!truncated };
+// `blank`: nothing but one flat colour (isBlank). `tabId`: the page it came from, for Try again. `replaces`:
+// the blank snip this one was captured for, dropped if nothing was done with it.
+function addSnip({ base, mode, source, truncated, reduced, grew, stopped, blank, tabId, replaces }) {
+  if (textEditor) commitTextEditor();   // a snip can arrive while text is being typed on another one
+  const snip = { id: uid(), name: defaultName(source, mode), mode, source, base, annotations: [], history: [], histIndex: -1, ocrText: "", truncated: !!truncated, blank: !!blank, tabId };
   snip.history = [snapshot(snip)];
   snip.histIndex = 0;
+  state.snips = state.snips.filter((s) => !(s.id === replaces && s.blank && s.history.length === 1));
   state.snips.push(snip);
-  state.activeId = snip.id;
   show("editor");
-  render();
-  renderGallery();
-  updateUndoRedo();
-  $("#ocr-text").value = "";
-  if (truncated) toast("Page was too large to capture fully — the bottom was cut off.", "err");
+  setActive(snip.id);
+  if (stopped) toast("Stopped early — the rest of the page isn't in the picture.");
+  else if (truncated) toast("Page was too large to capture fully — the bottom was cut off.", "err");
+  else if (grew) toast("The page kept growing — the part it added last isn't in the picture.", "err");
   else if (reduced) toast("Very long page — saved less sharp so that all of it fits.");
 }
 function setActive(id) {
@@ -164,6 +184,7 @@ function setActive(id) {
   renderGallery();
   updateUndoRedo();
   $("#ocr-text").value = active() ? active().ocrText || "" : "";
+  updateBlankBar();
 }
 function removeSnip(id) {
   const i = state.snips.findIndex((s) => s.id === id);
@@ -172,6 +193,57 @@ function removeSnip(id) {
   if (state.activeId === id) state.activeId = state.snips.length ? state.snips[Math.max(0, i - 1)].id : null;
   if (!state.snips.length) { $("#empty-title").textContent = "No snips yet"; show("empty"); return; }
   setActive(state.activeId);
+}
+
+/* ---------- blank captures ---------- */
+// Is the whole picture one flat colour (or see-through)? Read in strips and stopped at the first pixel that
+// differs, so only a picture that really is blank gets read to its end.
+const BLANK_STRIP = 1024 * 1024;   // px read at a time
+function isBlank(pic) {
+  const { width: w, height: h } = pic, rows = Math.max(1, Math.min(h, Math.floor(BLANK_STRIP / w)));
+  try {
+    const c = document.createElement("canvas"); c.width = w; c.height = rows;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    let first = null;
+    for (let y = 0; y < h; y += rows) {
+      const n = Math.min(rows, h - y);
+      ctx.clearRect(0, 0, w, rows);
+      ctx.drawImage(pic, 0, y, w, n, 0, 0, w, n);
+      const px = new Uint32Array(ctx.getImageData(0, 0, w, n).data.buffer);
+      if (first === null) first = px[0];
+      for (let i = 0; i < px.length; i++) if (px[i] !== first) return false;
+    }
+    return true;
+  } catch { return false; }   // only a warning: never lose the snip over it
+}
+// A warning above the picture, not a dialog: an empty page may be just what someone wanted.
+function updateBlankBar() {
+  const snip = active(), on = !!snip && snip.blank;
+  $("#blank-bar").hidden = !on;
+  $("#blank-msg").textContent = on ? "This snip is blank: one flat color, nothing else." : "";
+  $("#blank-retry").hidden = !on || (snip.mode !== "desktop" && snip.tabId == null);
+}
+function keepBlank() {
+  const snip = active(); if (!snip) return;
+  snip.blank = false;
+  updateBlankBar();
+}
+// Capture the same thing again: a screen or window here, a page by the worker, which goes back to that tab
+// and answers with "snip-again" (below).
+async function retryCapture() {
+  const snip = active(); if (!snip) return;
+  if (snip.mode === "desktop") return captureDesktop(snip.id);
+  try { await chrome.runtime.sendMessage({ type: "snip-retry", mode: snip.mode, tabId: snip.tabId, snipId: snip.id }); }
+  catch (e) { captureFailed((e && e.message) || "Capture failed."); }
+}
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== "snip-again") return;
+  sendResponse({ ok: true });
+  if (msg.error) captureFailed(msg.error); else openJob(msg.job, msg.snipId);
+});
+// A failed capture never takes the place of the snips that are open.
+function captureFailed(msg) {
+  if (state.snips.length) { show("editor"); toast(msg, "err"); } else showError(msg);
 }
 
 /* ---------- rendering ---------- */
@@ -211,13 +283,21 @@ function drawStrokePath(ctx, o, alpha) {
   ctx.stroke();
   ctx.restore();
 }
+// The side of a blur's blocks, in pixels. Small ones hide a line of text, but a large letter would show through
+// them, so a taller area gets larger ones: about four over its short side.
+function blurBlock(w, h) { return Math.max(14, Math.min(60, Math.min(w, h) / 4)); }
+// Only the part inside the picture is sampled and painted. Reading past the picture's edge would make the
+// outer blocks partly see-through, and what is under them would show.
 function drawBlur(ctx, base, o) {
-  const x = Math.round(o.x), y = Math.round(o.y), w = Math.round(o.w), h = Math.round(o.h);
+  const x = Math.max(0, Math.floor(o.x)), y = Math.max(0, Math.floor(o.y));
+  const w = Math.min(base.width, Math.ceil(o.x + o.w)) - x, h = Math.min(base.height, Math.ceil(o.y + o.h)) - y;
   if (w < 1 || h < 1) return;
-  const f = 0.07;
-  const tw = Math.max(1, Math.round(w * f)), th = Math.max(1, Math.round(h * f));
+  const block = blurBlock(w, h);
+  const tw = Math.max(1, Math.round(w / block)), th = Math.max(1, Math.round(h / block));
   const tmp = document.createElement("canvas"); tmp.width = tw; tmp.height = th;
-  tmp.getContext("2d").drawImage(base, x, y, w, h, 0, 0, tw, th);
+  const small = tmp.getContext("2d");
+  small.imageSmoothingQuality = "high";   // each block is the average of all it covers
+  small.drawImage(base, x, y, w, h, 0, 0, tw, th);
   ctx.save();
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(tmp, 0, 0, tw, th, x, y, w, h);
@@ -302,8 +382,10 @@ function drawCropPreview(ctx, snip, d) {
   const r = normalizeRect(d);
   ctx.save();
   ctx.fillStyle = "rgba(17,24,39,0.5)";
-  ctx.fillRect(0, 0, snip.base.width, snip.base.height);
-  if (r.w > 0 && r.h > 0) ctx.drawImage(snip.base, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+  ctx.beginPath();   // dim all but the selection, which keeps its marks (and its blurs) in view
+  ctx.rect(0, 0, snip.base.width, snip.base.height);
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.fill("evenodd");
   ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
   ctx.strokeRect(r.x, r.y, r.w, r.h);
   ctx.restore();
@@ -311,10 +393,13 @@ function drawCropPreview(ctx, snip, d) {
 
 // Base image + annotations (+ the in-progress draft), in content space.
 // The element under live text editing is skipped — the inline textarea stands in for it.
-function drawContent(ctx, snip, withDraft) {
+function drawContent(ctx, snip, withDraft, withSteps = true) {
+  // Enlarged (2× export), each captured pixel becomes 2×2 exact copies: smoothing would only blur it.
+  ctx.imageSmoothingEnabled = ctx.getTransform().a <= 1;
   ctx.drawImage(snip.base, 0, 0);
+  ctx.imageSmoothingEnabled = true;
   const nums = stepNumbers(snip.annotations);
-  for (const o of snip.annotations) { if (o.id === state.editingId) continue; drawOp(ctx, snip.base, o, nums.get(o.id)); }
+  for (const o of snip.annotations) { if (o.id === state.editingId || (o.type === "step" && !withSteps)) continue; drawOp(ctx, snip.base, o, nums.get(o.id)); }
   if (withDraft && draft) {
     if (draft.type === "crop") drawCropPreview(ctx, snip, draft);
     else drawOp(ctx, snip.base, normalizeDraft(draft));
@@ -410,22 +495,27 @@ function render() {
   const sel = selectedOp();
   if (sel && state.tool === "select" && !draft && !textEditor) drawSelection(vctx, snip, sel);
   vctx.restore();
+  updateExportSize(snip);
 }
 
-// Content only (base + annotations), no frame — used for OCR so the engine isn't fed the
-// decorative background.
-function flatten(snip) {
+// What OCR reads: no frame (decoration), and no step markers: their numbers point at the picture, they
+// aren't text in it. Without them the page shows whole, so text they touch is read too. Typed text stays:
+// it is there to be read. Same size as the picture, so line boxes need no conversion.
+function ocrImage(snip) {
   const c = document.createElement("canvas");
   c.width = snip.base.width; c.height = snip.base.height;
-  drawContent(c.getContext("2d"), snip, false);
+  drawContent(c.getContext("2d"), snip, false, false);
   return c;
 }
-// Final framed output — used for preview thumbnails, copy, and save.
-function compose(snip) {
+// Final framed output, for copy and save. At scale 2 the marks, text and frame are drawn at that size
+// (sharp), not enlarged; only the captured pixels are.
+function compose(snip, scale = 1) {
   const fm = frameMetrics(snip);
   const c = document.createElement("canvas");
-  c.width = Math.max(1, fm.outW); c.height = Math.max(1, fm.outH);
-  paintSnip(c.getContext("2d"), snip, false);
+  c.width = Math.max(1, fm.outW * scale); c.height = Math.max(1, fm.outH * scale);
+  const ctx = c.getContext("2d");
+  ctx.scale(scale, scale);
+  paintSnip(ctx, snip, false);
   return c;
 }
 
@@ -595,7 +685,7 @@ function applyResize(o, inter, p) {
     });
   }
 }
-// Selection overlay — drawn only on the live canvas, never in compose()/flatten() (export).
+// Selection overlay — drawn only on the live canvas, never in compose()/ocrImage() (export).
 function drawSelection(ctx, snip, o) {
   const fm = frameMetrics(snip), s = scaleFactor();
   ctx.save();
@@ -861,15 +951,44 @@ function clampRect(r, W, H) {
   const x1 = Math.max(0, Math.min(W, Math.round(r.x + r.w))), y1 = Math.max(0, Math.min(H, Math.round(r.y + r.h)));
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
+// Does segment a–b come within `m` px of the picture W × H? Its line is cut to the box side by side.
+function segmentNear(a, b, W, H, m) {
+  let t0 = 0, t1 = 1;
+  for (const [p, d, max] of [[a.x, b.x - a.x, W], [a.y, b.y - a.y, H]]) {
+    if (d === 0) { if (p < -m || p > max + m) return false; continue; }
+    const u = (-m - p) / d, v = (max + m - p) / d;
+    t0 = Math.max(t0, Math.min(u, v)); t1 = Math.min(t1, Math.max(u, v));
+  }
+  return t0 <= t1;
+}
+// Does any of a mark's paint fall inside the picture? An outline can lie wholly outside while its box
+// covers the picture; kept, it would be invisible and still catch every click. Pure — unit-tested.
+function markShows(o, W, H) {
+  const half = (o.type === "highlight" ? o.width * 3 : o.width || 0) / 2;
+  if (o.type === "arrow") return segmentNear({ x: o.x1, y: o.y1 }, { x: o.x2, y: o.y2 }, W, H, Math.max(half, Math.max(10, o.width * 3.2) * 0.41));   // 0.41: half the head's width
+  if (o.type === "pen" || o.type === "highlight") return o.points.some((p, i) => segmentNear(o.points[Math.max(0, i - 1)], p, W, H, half));
+  const b = getBBox(o), m = o.type === "step" ? Math.max(1, o.r * 0.07) : o.type === "rect" || o.type === "ellipse" ? half : 0;
+  if (b.x - m >= W || b.y - m >= H || b.x + b.w + m <= 0 || b.y + b.h + m <= 0) return false;
+  if (o.type === "rect") return !(b.x + m <= 0 && b.y + m <= 0 && b.x + b.w - m >= W && b.y + b.h - m >= H);
+  if (o.type === "ellipse") {
+    const rx = b.w / 2 - m, ry = b.h / 2 - m, cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    return rx <= 0 || ry <= 0 || [[0, 0], [W, 0], [0, H], [W, H]].some(([x, y]) => ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 > 1);
+  }
+  return true;
+}
+// Only the captured pixels are cut. The marks stay marks: they move along and end at the edge, and the ones
+// wholly outside go. The pixels under a blur stay in memory, as before a crop; every picture that leaves the
+// editor is painted with the blur on top.
 function applyCrop(snip, r) {
   const { x, y, w, h } = clampRect(r, snip.base.width, snip.base.height);
   if (w < 5 || h < 5) { render(); return; }
-  const flat = flatten(snip);
   const nb = document.createElement("canvas"); nb.width = w; nb.height = h;
-  nb.getContext("2d").drawImage(flat, x, y, w, h, 0, 0, w, h);
+  nb.getContext("2d").drawImage(snip.base, x, y, w, h, 0, 0, w, h);
   snip.base = nb;
-  snip.annotations = [];
-  snip.ocrLines = null; snip.ocrText = "";   // coordinates changed — invalidate cached OCR
+  const was = stepNumbers(snip.annotations);
+  for (const o of snip.annotations) applyMove(o, cloneOp(o), -x, -y);
+  snip.annotations = snip.annotations.filter((o) => markShows(o, w, h));
+  for (const [id, n] of stepNumbers(snip.annotations)) if (was.get(id) !== n) { toast("Some steps were cropped away. The rest were renumbered."); break; }
   state.selectedId = null;
   pushHistory(snip);
   selectTool("select");
@@ -882,8 +1001,17 @@ function applyCrop(snip, r) {
 // Ignored mid-gesture: restoring under a live draft/drag would commit that gesture on top of the
 // restored state on pointer-up and wipe the redo branch.
 function busy() { return !!(draft || interaction); }
-function undo() { const s = active(); if (busy()) return; if (s && s.histIndex > 0) { s.histIndex--; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
-function redo() { const s = active(); if (busy()) return; if (s && s.histIndex < s.history.length - 1) { s.histIndex++; restore(s, s.history[s.histIndex]); state.selectedId = null; render(); renderGallery(); updateUndoRedo(); updateSelectionUI(); } }
+function travel(delta) {
+  const s = active();
+  if (busy() || !s || !s.history[s.histIndex + delta]) return;
+  exitTextSelect();   // its text layer was read from the state being left, which may show what this one hides
+  s.histIndex += delta;
+  restore(s, s.history[s.histIndex]);
+  state.selectedId = null;
+  render(); renderGallery(); updateUndoRedo(); updateSelectionUI();
+}
+function undo() { travel(-1); }
+function redo() { travel(1); }
 function updateUndoRedo() {
   const s = active();
   $("#undo").disabled = !s || s.histIndex <= 0;
@@ -942,7 +1070,7 @@ function syncStyleToSelection() {
 /* ---------- toolbar ---------- */
 const HINTS = {
   select: "Click an element to select. Drag to move, drag a handle to resize, Delete to remove. Double-click text or a step number to edit it.",
-  crop: "Drag to crop. The selection becomes the new image.",
+  crop: "Drag to crop. The selection becomes the new image; your marks stay editable.",
   arrow: "Drag to draw an arrow.",
   rect: "Drag to draw a rectangle.",
   ellipse: "Drag to draw an ellipse.",
@@ -1031,21 +1159,51 @@ function updateFrameUI() {
 }
 
 /* ---------- export ---------- */
-function canvasToBlob(canvas, mime, quality) {
-  return new Promise((r) => canvas.toBlob(r, mime, quality));
+// Encoded in a worker, because canvas.toBlob waits for idle time on this page: with nothing animating,
+// Chrome may give it none and only starts after a timeout, 1 to 7 s for a picture that takes 20 ms.
+async function canvasToBlob(canvas, mime, quality) {
+  let worker, blob = null;
+  try {
+    const bmp = await createImageBitmap(canvas);
+    blob = await new Promise((resolve, reject) => {
+      worker = new Worker("encode.js");
+      worker.onmessage = (e) => resolve(e.data);
+      worker.onerror = reject;
+      worker.postMessage({ bmp, mime, quality }, [bmp]);
+    });
+  } catch { /* fall back below */ }
+  if (worker) worker.terminate();
+  return blob || new Promise((r) => canvas.toBlob(r, mime, quality));
+}
+// Does a 2× export stay inside the canvas budgets?
+function fitsDouble(fm) { return Math.max(fm.outW, fm.outH) * 2 <= MAX_EXPORT_SIDE && fm.outW * fm.outH * 4 <= MAX_OUT_AREA; }
+// The size the export will have, next to the choice. In real pixels, because "2×" alone could be taken for
+// the screen's own scale, which a Retina capture already has.
+function updateExportSize(snip) {
+  const fm = frameMetrics(snip), double = state.exportScale === 2, k = double && fitsDouble(fm) ? 2 : 1;
+  $("#export-size").textContent = `${double && k === 1 ? "Too big for 2×, saves as" : "Saves as"} ${fm.outW * k} × ${fm.outH * k} px`;
 }
 // The framed canvas for export. JPEG has no alpha, so a transparent-background frame would
-// encode its padding as black — flatten onto white for JPEG. PNG (and clipboard) keep alpha.
-function exportCanvas(snip) {
-  const c = compose(snip);
-  if (state.format !== "jpeg") return c;
-  const out = document.createElement("canvas");
-  out.width = c.width; out.height = c.height;
-  const ctx = out.getContext("2d");
+// encode its padding as black — put white behind it for JPEG. PNG (and clipboard) keep alpha.
+function exportCanvas(snip, mime, scale) {
+  const c = compose(snip, scale);
+  if (mime !== "image/jpeg") return c;
+  const ctx = c.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "destination-over";
   ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, out.width, out.height);
-  ctx.drawImage(c, 0, 0);
-  return out;
+  ctx.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+// Encode a snip at the chosen size → { blob, tooBig }. Falls back to 1× (tooBig) when 2× is over budget or
+// the browser can't make it.
+async function encodeSnip(snip, mime) {
+  const at = (scale) => canvasToBlob(exportCanvas(snip, mime, scale), mime, mime === "image/jpeg" ? state.jpegQuality : undefined);
+  const double = state.exportScale === 2;
+  if (double && fitsDouble(frameMetrics(snip))) {
+    try { const blob = await at(2); if (blob) return { blob, tooBig: false }; } catch { /* 1× below */ }
+  }
+  return { blob: await at(1), tooBig: double };
 }
 // Resolves true once Chrome accepted the download (false if it refused), so callers only claim
 // success when there is one.
@@ -1078,35 +1236,49 @@ async function copyImage() {
   try {
     // Hand the clipboard a *promise* of the PNG: encoding a big full-page snip can outlast the
     // click's user activation, and awaiting it first makes clipboard.write reject.
-    const png = canvasToBlob(compose(snip), "image/png").then((b) => { if (!b) throw new Error("the image is too large to encode"); return b; });
+    let tooBig = false;
+    const png = encodeSnip(snip, "image/png").then((r) => { if (!r.blob) throw new Error("the image is too large to encode"); tooBig = r.tooBig; return r.blob; });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-    toast("Copied to clipboard", "ok");
+    toast(tooBig ? "Copied at 1× — too big for 2×" : "Copied to clipboard", "ok");
   } catch (e) { toast("Couldn't copy: " + (e.message || e), "err"); }
+}
+// Says so while a save is under way: painting and encoding a very tall snip takes a second or two.
+async function saving(msg, work) {
+  toast(msg, "", true);
+  await nextPaint();
+  try { await work(); }
+  catch (e) { toast("Couldn't save: " + (e.message || e), "err"); }
 }
 async function saveImage() {
   const snip = active(); if (!snip) return;
-  const { mime, ext } = formatInfo();
-  const blob = await canvasToBlob(exportCanvas(snip), mime, mime === "image/jpeg" ? state.jpegQuality : undefined);
-  if (!blob) { toast("Couldn't encode the image.", "err"); return; }
-  if (await download(blob, `snip-${cleanName(snip.name)}-${timestamp()}.${ext}`)) toast("Saved to Downloads", "ok");
-  else toast("Couldn't save — the download was blocked.", "err");
+  await saving("Saving…", async () => {
+    const { mime, ext } = formatInfo();
+    const { blob, tooBig } = await encodeSnip(snip, mime);
+    if (!blob) { toast("Couldn't encode the image.", "err"); return; }
+    if (await download(blob, `snip-${cleanName(snip.name)}-${timestamp()}.${ext}`)) toast(tooBig ? "Saved at 1× — too big for 2×" : "Saved to Downloads", "ok");
+    else toast("Couldn't save — the download was blocked.", "err");
+  });
 }
 async function saveAll() {
   if (state.snips.length <= 1) return saveImage();
-  const { mime, ext } = formatInfo();
-  const zip = new JSZip();
-  const seen = {};
-  for (const snip of state.snips) {
-    const blob = await canvasToBlob(exportCanvas(snip), mime, mime === "image/jpeg" ? state.jpegQuality : undefined);
-    if (!blob) { toast(`Couldn't encode “${snip.name}” — it may be too large.`, "err"); return; }
-    let base = cleanName(snip.name);
-    seen[base] = (seen[base] || 0) + 1;
-    if (seen[base] > 1) base = `${base}-${seen[base]}`;
-    zip.file(`${base}.${ext}`, blob);
-  }
-  const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
-  if (await download(out, `snips-${timestamp()}.zip`)) toast(`Saved ${state.snips.length} snips as ZIP`, "ok");
-  else toast("Couldn't save — the download was blocked.", "err");
+  await saving(`Saving ${state.snips.length} snips…`, async () => {
+    const { mime, ext } = formatInfo();
+    const zip = new JSZip();
+    const seen = {};
+    let small = 0;
+    for (const snip of state.snips) {
+      const { blob, tooBig } = await encodeSnip(snip, mime);
+      if (!blob) { toast(`Couldn't encode “${snip.name}” — it may be too large.`, "err"); return; }
+      if (tooBig) small++;
+      let base = cleanName(snip.name);
+      seen[base] = (seen[base] || 0) + 1;
+      if (seen[base] > 1) base = `${base}-${seen[base]}`;
+      zip.file(`${base}.${ext}`, blob);
+    }
+    const out = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
+    if (await download(out, `snips-${timestamp()}.zip`)) toast(`Saved ${state.snips.length} snips as ZIP${small ? ` — ${small} at 1×, too big for 2×` : ""}`, "ok");
+    else toast("Couldn't save — the download was blocked.", "err");
+  });
 }
 
 /* ---------- OCR (local Tesseract; vendored, no network) ---------- */
@@ -1221,7 +1393,7 @@ async function runOCR() {
   $("#ocr").disabled = true;
   ocrStatus("Recognizing text…");
   try {
-    const data = await ocrRecognize(flatten(snip), (p) => { if (active() === snip) ocrStatus(`Recognizing… ${Math.round(p * 100)}%`); });
+    const data = await ocrRecognize(ocrImage(snip), (p) => { if (active() === snip) ocrStatus(`Recognizing… ${Math.round(p * 100)}%`); });
     const fresh = ocrStillValid(snip, snap);
     if (fresh) { snip.ocrText = data.text; snip.ocrLines = data.lines; }
     // Only touch the panel if it still shows this snip (the user may have switched snips).
@@ -1284,7 +1456,7 @@ async function enterTextSelect() {
   if (!snip.ocrLines) {
     const snap = snip.history[snip.histIndex];
     try {
-      const data = await ocrRecognize(flatten(snip), (p) => { if (token === ocrRunToken) tsMsg(`Recognizing text… ${Math.round(p * 100)}%`); });
+      const data = await ocrRecognize(ocrImage(snip), (p) => { if (token === ocrRunToken) tsMsg(`Recognizing text… ${Math.round(p * 100)}%`); });
       if (!ocrStillValid(snip, snap)) {        // edited mid-run: drop the stale (maybe redacted) text
         $("#grab-text").disabled = false;
         if (token === ocrRunToken) { exitTextSelect(); toast("The snip changed while reading it — try Grab text again.", "err"); }
@@ -1355,16 +1527,17 @@ async function grabDesktopFrame(streamId) {
     stream.getTracks().forEach((t) => t.stop());
   }
 }
-async function captureDesktop() {
+async function captureDesktop(replaces) {
   show("capturing");
   try {
     const streamId = await chooseDesktopMedia(["screen", "window"]);
     if (!streamId) { state.snips.length ? show("editor") : show("empty"); return; }
     const base = await grabDesktopFrame(streamId);
-    addSnip({ base, mode: "desktop", source: "screen" });
+    if (!base.width || !base.height) throw new Error("The screen capture came back empty.");
+    addSnip({ base, mode: "desktop", source: "screen", blank: isBlank(base), replaces });
   } catch (e) {
     const msg = (e && e.name === "NotAllowedError") ? "Screen capture was cancelled or denied." : (e && e.message) || "Screen capture failed.";
-    if (state.snips.length) { show("editor"); toast(msg, "err"); } else showError(msg);
+    captureFailed(msg);
   }
 }
 
@@ -1376,6 +1549,7 @@ async function loadSettings() {
       if (snipSettings.color) state.color = snipSettings.color;
       if (snipSettings.width) state.width = snipSettings.width;
       if (snipSettings.format) state.format = snipSettings.format;
+      if (snipSettings.exportScale === 2) state.exportScale = 2;
       if (snipSettings.frame) state.frame = { ...state.frame, ...snipSettings.frame };
     }
   } catch { /* defaults */ }
@@ -1384,12 +1558,13 @@ async function loadSettings() {
   if (state.frame.bg !== "custom" && !BACKGROUNDS.some((b) => b.id === state.frame.bg)) state.frame.bg = BACKGROUNDS[0].id;
 }
 function saveSettings() {
-  chrome.storage.local.set({ snipSettings: { color: state.color, width: state.width, format: state.format, frame: state.frame } }).catch(() => {});
+  chrome.storage.local.set({ snipSettings: { color: state.color, width: state.width, format: state.format, exportScale: state.exportScale, frame: state.frame } }).catch(() => {});
 }
 function applySettingsToUI() {
   $("#width").value = state.width;
   $("#color").value = /^#[0-9a-f]{6}$/i.test(state.color) ? state.color : "#ef4444";
   document.querySelectorAll('input[name="format"]').forEach((r) => { r.checked = r.value === state.format; });
+  document.querySelectorAll('input[name="export-scale"]').forEach((r) => { r.checked = +r.value === state.exportScale; });
   updateFrameUI();
 }
 
@@ -1414,6 +1589,7 @@ function wireUp() {
     else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") sn.blur();   // the save that follows must include it
   });
   document.querySelectorAll('input[name="format"]').forEach((r) => r.addEventListener("change", () => { if (r.checked) { state.format = r.value; saveSettings(); } }));
+  document.querySelectorAll('input[name="export-scale"]').forEach((r) => r.addEventListener("change", () => { if (r.checked) { state.exportScale = +r.value; saveSettings(); if (active()) updateExportSize(active()); } }));
 
   // Background frame
   $("#bg-enabled").addEventListener("change", (e) => { state.frame.enabled = e.target.checked; updateFrameUI(); render(); renderGallery(); saveSettings(); });
@@ -1439,8 +1615,10 @@ function wireUp() {
   });
   $("#ocr-close").addEventListener("click", () => { $("#ocr-pane").hidden = true; });
 
-  $("#choose-desktop").addEventListener("click", captureDesktop);
-  $("#add-desktop").addEventListener("click", captureDesktop);
+  $("#choose-desktop").addEventListener("click", () => captureDesktop());
+  $("#add-desktop").addEventListener("click", () => captureDesktop());
+  $("#blank-retry").addEventListener("click", retryCapture);
+  $("#blank-keep").addEventListener("click", keepBlank);
   $("#error-close").addEventListener("click", async () => { try { const me = await chrome.tabs.getCurrent(); if (me) chrome.tabs.remove(me.id); } catch { window.close(); } });
 
   view.addEventListener("pointerdown", onPointerDown);
@@ -1508,6 +1686,20 @@ function onKey(e) {
 }
 
 /* ---------- init ---------- */
+// Open the capture the worker left for us; `replaces` as in addSnip.
+async function openJob(job, replaces) {
+  try {
+    const rec = await idbTake(job);
+    if (!rec || !rec.blob) { captureFailed("This snip has expired. Capture again from the Catsnip toolbar icon."); return; }
+    const base = await canvasFromBlob(rec.blob);
+    addSnip({ base, mode: rec.mode, source: rec.source, truncated: rec.truncated, reduced: rec.reduced, grew: rec.grew, stopped: rec.stopped, blank: isBlank(base), tabId: rec.tabId, replaces });
+    // The record is consumed (one-shot). Drop ?job= so a reload/restore lands on the chooser
+    // instead of the misleading "expired" error.
+    try { history.replaceState(null, "", location.pathname); } catch {}
+  } catch (e) {
+    captureFailed((e && e.message) || "Couldn't load the snip.");
+  }
+}
 async function init() {
   await loadSettings();
   buildSwatches();
@@ -1525,20 +1717,7 @@ async function init() {
 
   if (job) {
     show("capturing");
-    try {
-      const rec = await idbTake(job);
-      if (!rec || !rec.blob) {
-        showError("This snip has expired. Capture again from the Snip toolbar icon.");
-        return;
-      }
-      const base = await canvasFromBlob(rec.blob);
-      addSnip({ base, mode: rec.mode, source: rec.source, truncated: rec.truncated, reduced: rec.reduced });
-      // The record is consumed (one-shot). Drop ?job= so a reload/restore lands on the chooser
-      // instead of the misleading "expired" error.
-      try { history.replaceState(null, "", location.pathname); } catch {}
-    } catch (e) {
-      showError((e && e.message) || "Couldn't load the snip.");
-    }
+    await openJob(job);
     return;
   }
 

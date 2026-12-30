@@ -340,3 +340,287 @@ test("OCR reads a snip over Tesseract's 32767 px limit in bands and puts the lin
   assert.equal(out.text, "band 1\nband 2\nband 3");
   assert.deepEqual(plain(out.lines.map((l) => l.y0)), [5, heights[0] + 5, heights[0] + heights[1] + 5]);
 });
+
+/* ---------- saving ---------- */
+// `reply` is what the encoding worker answers; an Error makes the worker fail to start.
+function loadSaver(reply) {
+  const jobs = [], toasts = [];
+  const ed = loadEditor({ extra: { Worker: function (file) {
+    this.postMessage = (msg) => { jobs.push({ file, ...msg }); setImmediate(() => (reply instanceof Error ? this.onerror(reply) : this.onmessage({ data: reply }))); };
+    this.terminate = () => { jobs.at(-1).terminated = true; };
+  } } });
+  newSnip(ed);
+  ed.ctx.__toast = (msg, kind, sticky) => toasts.push([msg, !!sticky]);
+  ed.get("toast = __toast");
+  return { ed, jobs, toasts };
+}
+test("canvasToBlob: encodes in the worker, not with the page's idle-time toBlob (regression)", async () => {
+  const { ed, jobs } = loadSaver("the blob");
+  const canvas = { toBlob: () => assert.fail("toBlob waits for idle time") };
+  assert.equal(await ed.get("canvasToBlob")(canvas, "image/jpeg", 0.9), "the blob");
+  assert.deepEqual([jobs[0].file, jobs[0].mime, jobs[0].quality, jobs[0].terminated], ["encode.js", "image/jpeg", 0.9, true]);
+});
+test("canvasToBlob: falls back to toBlob when the worker can't start or can't encode", async () => {
+  for (const reply of [new Error("no worker"), null]) {
+    const { ed } = loadSaver(reply);
+    assert.equal(await ed.get("canvasToBlob")({ toBlob: (cb, mime) => cb("own " + mime) }, "image/png"), "own image/png");
+  }
+});
+test("saveImage: says a save is under way before it paints and encodes", async () => {
+  const { ed, jobs, toasts } = loadSaver("the blob");
+  const done = ed.get("saveImage")();
+  assert.deepEqual(toasts, [["Saving…", true]]);
+  assert.equal(jobs.length, 0);
+  await done;
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(toasts.at(-1), ["Saved to Downloads", false]);
+});
+test("saveImage: a failure replaces the Saving message", async () => {
+  const { ed, toasts } = loadSaver("the blob");
+  ed.get("compose = () => { throw new Error('out of memory'); }");
+  await ed.get("saveImage")();
+  assert.deepEqual(toasts.at(-1), ["Couldn't save: out of memory", false]);
+});
+test("addSnip: says when the page grew during the capture, unless the bottom was cut off anyway", () => {
+  const { ed, toasts } = loadSaver("");
+  const add = (o) => ed.get("addSnip")({ base: { width: 400, height: 300 }, mode: "fullpage", source: "x", ...o });
+  add({ grew: true }); add({ grew: true, truncated: true }); add({});
+  assert.equal(toasts.length, 2);
+  assert.match(toasts[0][0], /kept growing/);
+  assert.match(toasts[1][0], /cut off/);
+});
+test("addSnip: says when the capture was stopped early", () => {
+  const { ed, toasts } = loadSaver("");
+  ed.get("addSnip")({ base: { width: 400, height: 300 }, mode: "fullpage", source: "x", stopped: true, reduced: true });
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0][0], /Stopped early/);
+});
+
+/* ---------- what OCR reads ---------- */
+test("ocrImage: leaves out the step markers only, at the picture's own size", () => {
+  const ed = loadEditor(), snip = newSnip(ed), drawn = [];
+  snip.annotations = ["arrow", "step", "text", "blur", "step"].map((type, i) => ({ id: String(i), type }));
+  ed.ctx.__draw = (_c, _b, o) => drawn.push(o.type);
+  ed.get("drawOp = __draw");
+  const c = ed.get("ocrImage")(snip);
+  assert.deepEqual(drawn, ["arrow", "text", "blur"]);
+  assert.deepEqual([c.width, c.height], [400, 300]);
+});
+
+/* ---------- 2x export ---------- */
+test("compose: at 2x the drawing is scaled, not the finished picture", () => {
+  const ed = loadEditor(), snip = newSnip(ed), scales = [], create = ed.ctx.document.createElement;
+  ed.ctx.document.createElement = () => ({ getContext: () => new Proxy({}, { get: (_t, k) => (k === "scale" ? (x, y) => scales.push([x, y]) : k === "getTransform" ? () => ({ a: 2 }) : k === "createLinearGradient" ? () => ({ addColorStop() {} }) : () => {}), set: () => true }) });
+  const fm = ed.get("frameMetrics")(snip), c = ed.get("compose")(snip, 2);
+  ed.ctx.document.createElement = create;   // the editor's own start-up is still running
+  assert.deepEqual([c.width, c.height], [fm.outW * 2, fm.outH * 2]);
+  assert.deepEqual(scales, [[2, 2]]);
+});
+test("fitsDouble: respects the side and area limits", () => {
+  const f = loadEditor().get("fitsDouble");
+  assert.equal(f({ outW: 1280, outH: 25000 }), true);
+  assert.equal(f({ outW: 1280, outH: 27000 }), false, "area");
+  assert.equal(f({ outW: 300, outH: 32000 }), true);
+  assert.equal(f({ outW: 300, outH: 32001 }), false, "side");
+});
+test("encodeSnip: 2x when it fits, otherwise 1x and says so; also when the browser fails at 2x", async () => {
+  const { ed } = loadSaver("blob"), used = [];
+  let failAt = 0;
+  ed.ctx.__export = (_s, _m, scale) => { used.push(scale); if (scale === failAt) throw new Error("no memory"); return {}; };
+  ed.get("exportCanvas = __export");
+  const run = async (w, h) => { used.length = 0; const r = await ed.get("encodeSnip")({ base: { width: w, height: h } }, "image/png"); return [r.blob, r.tooBig, used.join()]; };
+  ed.get("state.frame.enabled = false");
+  assert.deepEqual(await run(400, 300), ["blob", false, "1"]);
+  ed.get("state.exportScale = 2");
+  assert.deepEqual(await run(400, 300), ["blob", false, "2"]);
+  assert.deepEqual(await run(1280, 52000), ["blob", true, "1"]);
+  failAt = 2;
+  assert.deepEqual(await run(400, 300), ["blob", true, "2,1"]);
+});
+test("saveImage: says when 2x was too big", async () => {
+  const { ed, toasts } = loadSaver("the blob");
+  ed.get("state.exportScale = 2"); ed.get("fitsDouble = () => false");
+  await ed.get("saveImage")();
+  assert.match(toasts.at(-1)[0], /Saved at 1× — too big for 2×/);
+});
+test("the export size is remembered with the other settings", async () => {
+  let stored = { snipSettings: { exportScale: 2 } };
+  const chrome = chromeStub({ storage: { local: { get: async () => stored, set: async (v) => { stored = v; } } } });
+  const ed = loadEditor({ chrome });
+  await ed.get("loadSettings")();
+  assert.equal(ed.get("state.exportScale"), 2);
+  ed.get("state.exportScale = 1"); ed.get("saveSettings")();
+  assert.equal(stored.snipSettings.exportScale, 1);
+  stored = { snipSettings: { exportScale: 9 } };
+  await ed.get("loadSettings")();
+  assert.equal(ed.get("state.exportScale"), 1);
+});
+
+/* ---------- marks through a crop ---------- */
+const step = (id, x, y, seq) => ({ id, type: "step", x, y, r: 20, color: "#ef4444", seq });
+test("crop: marks stay marks, moved with the picture; undo and redo bring back each side whole", () => {
+  const ed = loadEditor(), snip = newSnip(ed);
+  snip.annotations = [
+    { id: "r", type: "rect", x: 120, y: 90, w: 50, h: 40, color: "#f00", width: 4 },
+    { id: "a", type: "arrow", x1: 110, y1: 80, x2: 160, y2: 120, color: "#f00", width: 4 },
+    { id: "p", type: "pen", points: [{ x: 101, y: 61 }, { x: 140, y: 100 }], color: "#f00", width: 4 },
+    { id: "b", type: "blur", x: 90, y: 50, w: 60, h: 30 },
+    step("s", 150, 100, 1),
+  ];
+  ed.get("pushHistory")(snip);
+  const before = plain(snip.annotations), base = snip.base;
+  ed.get("applyCrop")(snip, { x: 100, y: 60, w: 200, h: 150 });
+  const by = Object.fromEntries(plain(snip.annotations).map((o) => [o.id, o]));
+  assert.deepEqual(Object.keys(by), ["r", "a", "p", "b", "s"]);
+  assert.deepEqual([by.r.x, by.r.y, by.r.w], [20, 30, 50]);
+  assert.deepEqual([by.a.x1, by.a.y1, by.a.x2, by.a.y2], [10, 20, 60, 60]);
+  assert.deepEqual(by.p.points, [{ x: 1, y: 1 }, { x: 40, y: 40 }]);
+  assert.deepEqual([by.b.x, by.b.y, by.b.w], [-10, -10, 60], "it ends at the edge, but keeps its shape");
+  assert.deepEqual([by.s.x, by.s.y], [50, 40]);
+  ed.get("undo")();
+  assert.equal(snip.base, base);
+  assert.deepEqual(plain(snip.annotations), before);
+  ed.get("redo")();
+  assert.equal(snip.base.width, 200);
+  assert.deepEqual(plain(snip.annotations), Object.values(by));
+});
+test("crop: marks wholly outside go, the steps left are renumbered and it says so", () => {
+  const { ed, toasts } = loadSaver(""), snip = ed.get("active()");
+  snip.annotations = [step("s1", 30, 30, 1), step("s2", 150, 100, 2), step("s3", 200, 100, 3)];
+  ed.get("applyCrop")(snip, { x: 100, y: 60, w: 200, h: 150 });
+  assert.deepEqual([...ed.get("stepNumbers")(snip.annotations)], [["s2", 1], ["s3", 2]]);
+  assert.match(toasts.at(-1)[0], /renumbered/);
+  toasts.length = 0;
+  ed.get("applyCrop")(snip, { x: 0, y: 0, w: 150, h: 150 });
+  assert.equal(toasts.length, 0);
+});
+test("markShows: a mark counts only if its paint reaches the picture, not just its box", () => {
+  const shows = (o) => loadShows({ width: 4, ...o }, 100, 100), loadShows = loadEditor().get("markShows");
+  assert.equal(shows({ type: "rect", x: -20, y: -20, w: 140, h: 140 }), false, "a frame around the picture");
+  assert.equal(shows({ type: "rect", x: -20, y: 50, w: 140, h: 140 }), true);
+  assert.equal(shows({ type: "ellipse", x: -100, y: -100, w: 300, h: 300 }), false);
+  assert.equal(shows({ type: "ellipse", x: -5, y: -5, w: 110, h: 110 }), true, "it crosses the corners");
+  assert.equal(shows({ type: "arrow", x1: -90, y1: 50, x2: 50, y2: -90 }), false, "past the corner");
+  assert.equal(shows({ type: "arrow", x1: -50, y1: 50, x2: 150, y2: 50 }), true, "straight through");
+  assert.equal(shows({ type: "pen", points: [{ x: -50, y: -50 }, { x: 150, y: 150 }] }), true, "no point inside, the line is");
+  assert.equal(shows({ type: "pen", points: [{ x: -50, y: 0 }, { x: -50, y: 90 }] }), false);
+  assert.equal(shows({ type: "highlight", width: 10, points: [{ x: -14, y: 0 }, { x: -14, y: 90 }] }), true, "painted 3x as wide");
+  assert.equal(shows({ type: "blur", x: -20, y: -20, w: 140, h: 140 }), true, "it fills its box");
+  assert.equal(shows({ type: "blur", x: -20, y: 0, w: 20, h: 40 }), false);
+  assert.equal(shows({ type: "step", x: -21, y: 50, r: 20 }), true);
+  assert.equal(shows({ type: "step", x: -30, y: 50, r: 20 }), false);
+});
+test("drawBlur: samples and paints only inside the picture, so no block is see-through (regression)", () => {
+  const ed = loadEditor(), calls = [], create = ed.ctx.document.createElement;
+  const rec = (name) => new Proxy({}, { get: (_t, k) => (k === "drawImage" ? (_i, ...a) => calls.push([name, ...a]) : () => {}), set: () => true });
+  ed.ctx.document.createElement = () => ({ getContext: () => rec("sample") });
+  const base = { width: 200, height: 100 };
+  ed.get("drawBlur")(rec("paint"), base, { x: -50, y: 80, w: 150, h: 60 });
+  assert.deepEqual(calls, [["sample", 0, 80, 100, 20, 0, 0, 7, 1], ["paint", 0, 0, 7, 1, 0, 80, 100, 20]]);
+  calls.length = 0;
+  ed.get("drawBlur")(rec("paint"), base, { x: 10.4, y: 10.4, w: 20.4, h: 20.4 });
+  assert.deepEqual(calls[1].slice(-4), [10, 10, 21, 21], "part-covered pixels are covered whole");
+  calls.length = 0;
+  ed.get("drawBlur")(rec("paint"), base, { x: 200, y: 0, w: 50, h: 50 });
+  assert.equal(calls.length, 0);
+  ed.ctx.document.createElement = create;
+});
+test("drawBlur: the blocks grow with the area, so large letters can't be read through it", () => {
+  const block = loadEditor().get("blurBlock");
+  assert.equal(block(300, 20), 14, "a line of text, as before");
+  assert.equal(block(400, 120), 30, "four rows over a big heading");
+  assert.equal(block(120, 400), 30);
+  assert.equal(block(2000, 1500), 60, "a whole page stays recognizable as a page");
+});
+
+test("extracted text on show goes when a blur or crop may hide part of it, and stays for other marks", () => {
+  const ed = loadEditor(), snip = newSnip(ed), doc = ed.ctx.document, old = doc.querySelector, box = { value: "" };
+  doc.querySelector = (s) => (s === "#ocr-text" ? box : old(s));
+  const add = (o) => { snip.annotations.push(o); ed.get("pushHistory")(snip); };
+  box.value = "secret"; add({ id: "r", type: "rect", x: 1, y: 1, w: 9, h: 9 });
+  assert.equal(box.value, "secret");
+  add({ id: "b", type: "blur", x: 1, y: 1, w: 9, h: 9 });
+  assert.equal(box.value, "");
+  ed.get("undo")(); box.value = "secret"; ed.get("redo")();
+  assert.equal(box.value, "", "redo puts the blur back");
+  box.value = "secret"; ed.get("applyCrop")(snip, { x: 0, y: 0, w: 50, h: 50 });
+  assert.equal(box.value, "");
+});
+test("undo and redo leave Grab-text mode: its words were read from the other state", () => {
+  const ed = loadEditor(), snip = newSnip(ed);
+  snip.annotations.push({ id: "b", type: "blur", x: 1, y: 1, w: 9, h: 9 }); ed.get("pushHistory")(snip);
+  ed.get("undo")();
+  ed.get("state").textSelect = true;
+  ed.get("redo")();
+  assert.equal(ed.get("state").textSelect, false);
+});
+
+/* ---------- blank captures ---------- */
+// A picture given as px(x, y) → 32-bit colour; counts how many pixels are read.
+function blankTester(w, h, px) {
+  const ed = loadEditor(), create = ed.ctx.document.createElement, out = { read: 0 };
+  ed.ctx.document.createElement = () => {
+    let top = 0;
+    return { getContext: () => ({ clearRect() {}, drawImage: (_p, _x, y) => { top = y; }, getImageData: (_x, _y, cw, n) => {
+      const a = new Uint32Array(cw * n); out.read += a.length;
+      for (let i = 0; i < a.length; i++) a[i] = px(i % cw, top + Math.floor(i / cw));
+      return { data: { buffer: a.buffer } };
+    } }) };
+  };
+  out.blank = ed.get("isBlank")({ width: w, height: h });
+  ed.ctx.document.createElement = create;
+  return out;
+}
+test("isBlank: one flat colour or see-through is blank; a single other pixel anywhere is not", () => {
+  assert.equal(blankTester(1500, 1500, () => 0xffffffff).blank, true);
+  assert.equal(blankTester(1500, 1500, () => 0).blank, true);
+  assert.equal(blankTester(1500, 1500, (x, y) => (x === 1499 && y === 1499 ? 0xfffefefe : 0xffffffff)).blank, false);
+});
+test("isBlank: a very large picture with content is settled in the first strip", () => {
+  const r = blankTester(1280, 52000, (_x, y) => (y === 300 ? 0xff000000 : 0xffffffff));
+  assert.equal(r.blank, false);
+  assert.ok(r.read <= 1024 * 1024);
+});
+test("Try again: the new capture replaces the blank snip, but not one that was kept or marked", () => {
+  const ed = loadEditor(), base = { width: 100, height: 100 };
+  const add = (o) => { ed.get("addSnip")({ base, mode: "visible", source: "x", ...o }); return ed.get("active()"); };
+  const other = add({}), b1 = add({ blank: true, tabId: 4 });
+  const n1 = add({ replaces: b1.id });
+  assert.deepEqual(plain(ed.get("state").snips.map((s) => s.id)), [other.id, n1.id]);
+  const b2 = add({ blank: true }); ed.get("keepBlank")();
+  assert.equal(b2.blank, false);
+  add({ replaces: b2.id });
+  assert.ok(ed.get("state").snips.includes(b2));
+  const b3 = add({ blank: true }); ed.get("applyCrop")(b3, { x: 0, y: 0, w: 50, h: 50 });
+  add({ replaces: b3.id });
+  assert.ok(ed.get("state").snips.includes(b3));
+});
+test("Try again: asks the worker for the same page; a failed capture leaves the snips alone", async () => {
+  const sent = [], shown = []; let hear;
+  const chrome = chromeStub();
+  chrome.runtime.sendMessage = async (m) => { sent.push(plain(m)); };
+  chrome.runtime.onMessage.addListener = (f) => { hear = f; };
+  const ed = loadEditor({ chrome });
+  ed.ctx.__show = (w) => shown.push(w); ed.get("show = __show");
+  ed.get("addSnip")({ base: { width: 9, height: 9 }, mode: "fullpage", source: "x", blank: true, tabId: 4 });
+  const snip = ed.get("active()");
+  await ed.get("retryCapture")();
+  assert.deepEqual(sent, [{ type: "snip-retry", mode: "fullpage", tabId: 4, snipId: snip.id }]);
+  let answer; hear({ type: "snip-again", error: "no", snipId: snip.id }, {}, (r) => { answer = r; });
+  assert.equal(answer.ok, true);
+  assert.equal(ed.get("active()"), snip);
+  assert.equal(shown.at(-1), "editor");
+});
+test("a failed or empty screen capture keeps the snip being edited", async () => {
+  const ed = loadEditor(), snip = newSnip(ed), shown = [];
+  await new Promise((r) => setTimeout(r, 5));     // let the editor's own start-up end
+  ed.ctx.__show = (w) => shown.push(w); ed.get("show = __show");
+  ed.get('chooseDesktopMedia = async () => "id"');
+  for (const grab of ['async () => { throw new Error("no") }', "async () => ({ width: 0, height: 0 })"]) {
+    ed.get("grabDesktopFrame = " + grab);
+    await ed.get("captureDesktop")();
+    assert.equal(ed.get("active()"), snip);
+    assert.equal(ed.get("state").snips.length, 1);
+    assert.equal(shown.at(-1), "editor");
+  }
+});
